@@ -23,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <optional>
+#include <stop_token>
 #include <unordered_map>
 
 #include "IPlotter.hpp"
@@ -91,6 +92,7 @@ public:
                        const std::shared_ptr<tft::RigidTransform3D> aPredictedPose = nullptr) override;
 
     void updateTimestamp(const utils::TTimestamp& aTimestamp) override;
+    void updateStatus(const PlotterStatus& status) override;
 
     void recordFrameTime(std::chrono::steady_clock::duration elapsed) override;
 
@@ -109,6 +111,7 @@ public:
 
     // Start visualization (runs in main thread)
     void run() override;
+    void runUntilStopped(std::stop_token stop);
 
 private:
     std::atomic<bool> mQuit{false};
@@ -139,8 +142,8 @@ private:
     std::deque<double> mRecentFrameTimesMs;
     double mRecentFrameTimeSumMs{0.0};
     std::mutex mFrameTimeMutex;
-    std::size_t mDisplayedKeyframeCount{0};
-    std::size_t mDisplayedMapPointCount{0};
+    PlotterStatus mStatus;
+    std::mutex mStatusMutex;
 
     double mImageAspectRatio {1920.0/1080.0};
 

@@ -47,6 +47,7 @@ public:
     std::uint64_t mVisibleInTracking{0};
     // Accepted tracking observations after creation; triangulation is excluded.
     std::uint64_t mNumInlierObservations{0};
+    std::uint64_t mLastTrackedGeneration{0};
 
 private:
     void updateDescriptor(const DescriptorPtr& descriptor);

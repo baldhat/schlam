@@ -12,6 +12,7 @@
 
 #include "MapTypes.h"
 #include "Ransac.h"
+#include "TrackingState.hpp"
 #include "config/Config.hpp"
 #include "utils.hpp"
 
@@ -40,12 +41,6 @@ struct SynchronizedData {
     std::shared_ptr<IMUData> imuData;
     std::shared_ptr<GTData> gtData;
     std::shared_ptr<tft::RigidTransform3D> cameraToWorld;
-};
-
-enum class TrackingState {
-    INITIALIZING,
-    TRACKING,
-    LOST
 };
 
 struct PredictedPose {
@@ -128,8 +123,8 @@ private:
 
     void triangulateUnmatchedFeatures(const std::size_t frameId);
 
-    void initialize(const SynchronizedData& data);
-    void track(const SynchronizedData& data);
+    std::size_t initialize(const SynchronizedData& data);
+    std::size_t track(const SynchronizedData& data);
     void localMapping();
 
     void setFrameAsReference(

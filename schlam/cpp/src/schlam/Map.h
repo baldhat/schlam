@@ -10,6 +10,8 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <map>
@@ -20,6 +22,7 @@
 #include "KeyPoint.h"
 #include "MapPoint.hpp"
 #include "tft/rigid_transform_3d.hpp"
+#include "utils.hpp"
 
 struct MapPointMatch;
 class Frame;
@@ -38,6 +41,23 @@ struct MapSnapshot {
     std::vector<KeyFrameSnapshot> keyFrames;
 };
 
+struct MapGeometrySnapshot {
+    struct Point {
+        Eigen::Vector3d position;
+        bool tracked;
+    };
+
+    struct KeyFramePose {
+        utils::TTimestamp timestamp;
+        std::shared_ptr<const tft::RigidTransform3D> mapToCamera;
+    };
+
+    std::vector<Point> points;
+    std::vector<KeyFramePose> keyFrames;
+    std::optional<std::uint64_t> revision;
+    std::optional<utils::TTimestamp> trackingTimestamp;
+};
+
 struct Observation {
     DescriptorPtr descriptor;
     Eigen::Vector3d acceptedCameraCenter;
@@ -48,6 +68,12 @@ struct TrackingSnapshot {
     std::map<MapPointId, Observation> newObservations;
     std::map<MapPointId, std::uint64_t> visibleInTracking;
     std::string frame;
+};
+
+struct MapCounts {
+    std::size_t points{0};
+    std::size_t trackedPoints{0};
+    std::size_t keyFrames{0};
 };
 
 class Map {
@@ -64,10 +90,14 @@ public:
     KeyFrameId addKeyFrame(const std::shared_ptr<Frame>& frame);
 
     MapSnapshot getSnapshot() const;
+    bool tryGetGeometrySnapshot(MapGeometrySnapshot& snapshot) const;
     TrackingSnapshot getTrackingSnapshot() const;
+    MapCounts getCounts() const;
     void updateMapPointPosition(MapPointId pointId, const Eigen::Vector3d& position);
     void updateKeyFramePose(KeyFrameId keyFrameId, const tft::RigidTransform3D& mapToCamera);
-    void applyTrackingSnapshot(const TrackingSnapshot& snapshot);
+    void applyTrackingSnapshot(const TrackingSnapshot& snapshot,
+                               std::optional<utils::TTimestamp> timestamp = std::nullopt);
+    void setTrackedPoints(const utils::TTimestamp& timestamp, std::span<const MapPointId> points = {});
     void addObservation(KeyFrameId keyFrameId, std::size_t featureIndex, MapPointId pointId);
     bool removePoint(MapPointId pointId);
 
@@ -82,9 +112,17 @@ public:
     KeyFrameId nextKeyFrameId{0};
 
 private:
+    // Called with mMutex held. A new generation clears the flags without walking the map.
+    void beginTrackingFrame(const utils::TTimestamp& timestamp);
+    void markTracked(MapPoint& point);
+
     schlam::config::Mapping mMappingSettings;
     schlam::config::MapPoints mMapPointSettings;
     mutable std::mutex mMutex;
+    std::uint64_t mGeometryRevision{0};
+    std::uint64_t mTrackingGeneration{0};
+    std::size_t mTrackedPointCount{0};
+    std::optional<utils::TTimestamp> mTrackingTimestamp;
 };
 
 

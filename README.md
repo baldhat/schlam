@@ -4,7 +4,7 @@
 
 A from-scratch visual(-inertial) SLAM playground. The core building blocks of a SLAM frontend — feature detection, matching, RANSAC-based pose estimation, and bundle adjustment — are implemented by hand rather than taken off the shelf, in two parallel implementations:
 
-- **C++** (`schlam/cpp`): the main pipeline, supporting the [EuRoC MAV dataset](https://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets) and KITTI Odometry, with configurable Pangolin visualization or headless operation.
+- **C++** (`schlam/cpp`): the main pipeline, supporting the [EuRoC MAV dataset](https://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets) and KITTI Odometry, with Pangolin, ROS 2, and headless plotter options.
 - **Python** (`schlam/python`): a PyTorch-based prototyping ground with IMU preintegration, pyceres bundle adjustment, and ROS 2 visualization. Supports EuRoC MAV and KITTI Odometry.
 
 ## C++ pipeline
@@ -16,7 +16,7 @@ The main executable (`src/main.cpp`) runs a frame-to-frame visual odometry loop:
 3. **Matching** (`Matcher`) — windowed descriptor matching between consecutive frames.
 4. **Initial reconstruction** (`Ransac`) — essential matrix estimation with RANSAC, pose recovery, and point triangulation.
 5. **Optimization** (`Optimizer`) — two-view bundle adjustment over poses and landmarks using [g2o](https://github.com/RainerKuemmerle/g2o) (Levenberg-Marquardt with Huber kernels).
-6. **Visualization** (`src/plotting`) — Pangolin viewer showing the camera frustum, point cloud, and coordinate frames, or `DummyPlotter` for headless runs.
+6. **Visualization** (`src/plotting`) — interactive Pangolin viewer, ROS 2 publishing for RViz and telemetry consumers, and `DummyPlotter` for headless runs.
 
 `src/tft` is a small transform-tree library ("tf for the rest of us") for registering and chaining rigid 3D transforms between named coordinate frames (`imu`, `cam0`, `world`, ...).
 
@@ -53,7 +53,7 @@ ctest --test-dir build/Release --output-on-failure
 
 Replace `Release` with `Debug` throughout to build and test Debug. `conan profile detect --force` replaces the default Conan profile; keep an existing custom profile if you already use one.
 
-Use the Conan option `-o '&:with_pangolin=False'` to build a headless `app` that uses `DummyPlotter` with any YAML config. [Build instructions for the headless variant](schlam/cpp/recipes/README.md#building-without-pangolin).
+Use the Conan option `-o '&:with_pangolin=False'` to build a headless `app`. [Build instructions for the headless variant](schlam/cpp/recipes/README.md#building-without-pangolin).
 
 ### Running
 
@@ -83,6 +83,39 @@ build/Release/app config/kitti.yaml
 ```
 
 With no argument, `app` uses `config/mav.yaml`. Edit `dataset.sequence` in the selected config to run another sequence. The `tft` executable runs the transform-tree visualization on its own.
+
+### ROS 2 plotter
+
+Install the ROS 2 development packages for `rclcpp`, `diagnostic_msgs`, `nav_msgs`, `sensor_msgs`, and `tf2_msgs`. Source the ROS 2 environment before configuring CMake and before running the app. For example, with ROS 2 Jazzy and the existing headless Conan build, run these commands from `schlam/cpp`:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+cmake --preset conan-headless-release -DSCHLAM_WITH_ROS2=ON
+source build/headless/Release/generators/conanrun.sh
+cmake --build --preset conan-headless-release --parallel
+```
+
+In the YAML config for your dataset, set `plotter.type` to `Ros2Plotter`, then pass that config to `app`. Standard ROS arguments can follow the config. In RViz, use `world` as the fixed frame.
+
+| Topic | ROS 2 type | Contents |
+| --- | --- | --- |
+| `/points` | `sensor_msgs/msg/PointCloud2` | World coordinates as FLOAT32 `x`, `y`, and `z`, plus a UINT8 `tracked` field |
+| `/keyframes` | `nav_msgs/msg/Path` | Optimized keyframe poses in world coordinates, ordered by keyframe ID |
+| `/camera_path`, `/gt_path` | `nav_msgs/msg/Path` | Predicted and available ground-truth camera trajectories |
+| `/tf` | `tf2_msgs/msg/TFMessage` | Predicted camera and available ground-truth poses relative to `world` |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | Camera pose in the IMU frame for datasets with IMU calibration |
+| `/camera/camera_info` | `sensor_msgs/msg/CameraInfo` | Camera intrinsics and dimensions |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | Tracking state, tracked and total map points, candidate matches, keyframes, processed frames, and frame time |
+| `/schlam/timestamp` | `builtin_interfaces/msg/Time` | Dataset timestamp of the published frame |
+| `/schlam/frame_time_ms` | `std_msgs/msg/Float64` | Frame processing duration in milliseconds |
+
+The cloud timestamp identifies the frame used for the `tracked` flags. A value of `1` means the frame accepted that point as an inlier. A rejected frame clears the flags, and the frame that initializes the map marks its initial inlier landmarks.
+
+Map, keyframe, path, camera info, static TF, and diagnostic topics use reliable, transient-local QoS with depth 1. The `/schlam/*` streams use best-effort QoS with depth 1. Camera publishing is limited to calibration, dimensions, and poses. With EuRoC, the TF chain is `world → gt/body → gt/cam0`. Add a TF display in RViz to visualize the calibrated IMU and camera frames.
+
+The worker publishes the latest frame at up to about 30 Hz and updated maps and paths at up to 5 Hz. The handoff can coalesce intermediate frames under load and buffers up to 1,024 pending samples per path. Each published trajectory retains the most recent 8,192 samples. The worker flushes pending updates after local mapping finishes.
+
+The Pangolin status bar and headless console also report tracking state, tracked and total map points, candidate matches, keyframes, and processed frames.
 
 ### Run results
 

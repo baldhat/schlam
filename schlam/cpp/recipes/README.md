@@ -57,7 +57,7 @@ cmake --build --preset conan-headless-release --parallel "$(nproc)"
 ctest --preset conan-headless-release --output-on-failure
 ```
 
-The Conan toolchain sets `SCHLAM_WITH_PANGOLIN=OFF` in CMake. This build omits `PangolinPlotter` and the `tft` visualization executable. `build/headless/Release/app` uses `DummyPlotter` with any YAML config. For Debug, use `build_type=Debug`, the `conan-headless-debug` preset, and `build/headless/Debug`.
+The Conan toolchain sets `SCHLAM_WITH_PANGOLIN=OFF` in CMake. This build omits `PangolinPlotter` and the `tft` visualization executable. `build/headless/Release/app` defaults to `DummyPlotter` and can also use the optional [ROS 2 plotter](../../../README.md#ros-2-plotter). For Debug, use `build_type=Debug`, the `conan-headless-debug` preset, and `build/headless/Debug`.
 
 ## CI and dataset validation
 

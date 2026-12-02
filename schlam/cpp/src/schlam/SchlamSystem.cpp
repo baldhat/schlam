@@ -42,13 +42,15 @@ SchlamSystem::SchlamSystem(
     , reconstructor_(settings_.reconstruction)
     , localMappingQueue_(settings_.mapping.queueCapacity) {
 
-    if (dataset_->hasGT()) {
+    if (dataset_->hasGT() || dataset_->hasIMU()) {
         cameraToIMU_ = transformer_->findTransform("gt/cam0", "gt/body");
     }
+    if (dataset_->hasIMU() && cameraToIMU_) plotter_->setCameraToImu(cameraToIMU_);
 }
 
 SchlamSystem::~SchlamSystem() {
     finishLocalMapping();
+    plotter_->finish();
 }
 
 SchlamResult SchlamSystem::run() {
@@ -67,22 +69,24 @@ SchlamResult SchlamSystem::run() {
 
         plotter_->updateFrustum(data.imageData);
 
+        std::size_t candidateMatches = 0;
         switch (state_) {
             case TrackingState::INITIALIZING:
-                initialize(data);
+                candidateMatches = initialize(data);
                 break;
             case TrackingState::TRACKING:
-                track(data);
+                candidateMatches = track(data);
                 break;
             case TrackingState::LOST:
                 break;
 
         }
 
+        ++processedFrames;
+        plotter_->updateStatus({state_, processedFrames, candidateMatches, map_ ? map_->getCounts() : MapCounts{}});
         FrameMarkNamed("Frame");
         const double frameMilliseconds = frameTimer.finish();
         processingMilliseconds += frameMilliseconds;
-        ++processedFrames;
         std::cout << "Frame handling took " << frameMilliseconds << " ms" << std::endl;
         while (plotter_->shouldPause() && !plotter_->shouldQuit()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -90,6 +94,7 @@ SchlamResult SchlamSystem::run() {
     }
 
     finishLocalMapping();
+    plotter_->finish();
 
     SchlamResult result = buildResult(processedFrames, processingMilliseconds);
     return result;
@@ -144,7 +149,7 @@ SynchronizedData SchlamSystem::getNextSynchronizedData() {
     return {imageData, imuData, gtData, cameraToWorld};
 }
 
-void SchlamSystem::initialize(const SynchronizedData& data) {
+std::size_t SchlamSystem::initialize(const SynchronizedData& data) {
     ZoneScoped;
     auto frame = std::make_shared<Frame>(data.imageData);
 
@@ -152,7 +157,7 @@ void SchlamSystem::initialize(const SynchronizedData& data) {
 
     if (!referenceFrame_) {
         setFrameAsReference(frame, data.cameraToWorld);
-        return;
+        return 0;
     }
 
     if (data.cameraToWorld) {
@@ -165,13 +170,14 @@ void SchlamSystem::initialize(const SynchronizedData& data) {
                                  settings_.initialization.matchHammingDistance,
                                  settings_.initialization.matchWindowPixels);
     plotter_->plotMatches(oldFrame->mImage, frame->mImage, matches);
-    TracyPlot("Matches", static_cast<int64_t>(matches.size()));
+    const auto candidateMatches = matches[0].size();
+    TracyPlot("Matches", static_cast<int64_t>(candidateMatches));
 
-    if (matches[0].size() < settings_.initialization.minimumMatches) {
+    if (candidateMatches < settings_.initialization.minimumMatches) {
         setFrameAsReference(frame, data.cameraToWorld);
         TracyPlot("New reference", data.imageData->mTimestamp.time_since_epoch().count());
         std::cout << "Selecting new reference" << std::endl;
-        return;
+        return candidateMatches;
     }
 
     auto reconstructOpt = reconstructor_.reconstructInitial(matches[0], matches[1], data.imageData->mIntrinsics);
@@ -188,7 +194,7 @@ void SchlamSystem::initialize(const SynchronizedData& data) {
         );
 
         if (referenceGTCameraPose_ && data.cameraToWorld &&
-            scaleToBaseline(referenceGTCameraPose_, data.cameraToWorld, t_opt, pts_opt)) return;
+            scaleToBaseline(referenceGTCameraPose_, data.cameraToWorld, t_opt, pts_opt)) return candidateMatches;
 
         const std::string frameName = "pred/cam0";
         const auto referenceToNew = std::make_shared<tft::RigidTransform3D>(
@@ -198,11 +204,11 @@ void SchlamSystem::initialize(const SynchronizedData& data) {
         transformer_->registerTransform(referenceCameraToWorld_);
         const auto newCameraToWorld = referenceCameraToWorld_ * referenceToNew->inverse();
         transformer_->registerTransform(newCameraToWorld);
+        plotter_->updateFrustum(data.imageData, newCameraToWorld);
         if (!referenceGTCameraPose_) {
             plotter_->addPredictedCameraPosition(referenceCameraToWorld_->mTranslation);
         }
         plotter_->addPredictedCameraPosition(newCameraToWorld->mTranslation);
-        plotter_->updateFrustum(data.imageData, newCameraToWorld);
 
         motionModel_.addPose(transformer_->findTransform(referenceFrameName_, "world"), referenceFrame_->mTimestamp);
         motionModel_.addPose(transformer_->findTransform(frameName, "world"), frame->mTimestamp);
@@ -217,9 +223,10 @@ void SchlamSystem::initialize(const SynchronizedData& data) {
         state_ = TrackingState::TRACKING;
         localMappingThread_ = std::thread(&SchlamSystem::localMapping, this);
     }
+    return candidateMatches;
 }
 
-void SchlamSystem::track(const SynchronizedData& data) {
+std::size_t SchlamSystem::track(const SynchronizedData& data) {
     ZoneScoped;
      // TODO Try if polynomic estimator works better
     auto estimatedPose = motionModel_.estimateLinearAt(data.imageData->mTimestamp);
@@ -273,7 +280,7 @@ void SchlamSystem::track(const SynchronizedData& data) {
         }
         const auto mapToWorld = transformer_->findTransform(trackingSnapshot.frame, "world");
 
-        map_->applyTrackingSnapshot(trackingSnapshot);
+        map_->applyTrackingSnapshot(trackingSnapshot, frame->mTimestamp);
 
         if (map_->decideNewKeyframe(inlierCount, framesSinceLastKeyframe_, localMappingIdle_)) {
             framesSinceLastKeyframe_ = 0;
@@ -291,6 +298,8 @@ void SchlamSystem::track(const SynchronizedData& data) {
         predictedPath_.push_back({data.imageData->mTimestamp,
             cameratoworld->mRotation, cameratoworld->mTranslation});
         plotter_->addPredictedCameraPosition(cameratoworld->mTranslation);
+    } else {
+        map_->setTrackedPoints(frame->mTimestamp);
     }
 
     framesSinceLastKeyframe_++;
@@ -298,6 +307,7 @@ void SchlamSystem::track(const SynchronizedData& data) {
         std::cout << "Lost tracking!" << std::endl;
         state_ = TrackingState::LOST;
     }
+    return matches.size();
 }
 
 void SchlamSystem::localMapping() {
@@ -358,6 +368,7 @@ void SchlamSystem::buildMap(std::string prevFrameName,
         map_->addObservation(referenceKeyFrameId, referenceFeatureIndex, pointIds[pointIndex]);
         map_->addObservation(initialKeyFrameId, initialFeatureIndex, pointIds[pointIndex]);
     }
+    map_->setTrackedPoints(frame->mTimestamp, pointIds);
 }
 
 void SchlamSystem::triangulateUnmatchedFeatures(const std::size_t frameId) {

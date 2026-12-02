@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(SCHLAM_USE_OPENCV_RECONSTRUCTION
     "Use OpenCV essential-matrix estimation and triangulation for reconstruction" OFF)
 option(SCHLAM_WITH_PANGOLIN "Build the Pangolin viewer and transform demo" ON)
+option(SCHLAM_WITH_ROS2 "Build the ROS 2 plotter" OFF)
 option(SCHLAM_TRACY_TRACK_ALLOCATIONS "Trace app allocations and frees with Tracy" OFF)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -143,7 +144,23 @@ if(SCHLAM_WITH_PANGOLIN)
     )
 endif()
 
-add_executable(app src/main.cpp)
+add_executable(app src/main.cpp src/AppFactory.cpp)
+if(SCHLAM_WITH_ROS2)
+    find_package(rclcpp REQUIRED)
+    find_package(diagnostic_msgs REQUIRED)
+    find_package(nav_msgs REQUIRED)
+    find_package(sensor_msgs REQUIRED)
+    find_package(tf2_msgs REQUIRED)
+    target_sources(${PROJECT_NAME} PRIVATE src/plotting/Ros2Plotter.cpp src/plotting/Ros2Plotter.hpp)
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        rclcpp::rclcpp
+        diagnostic_msgs::diagnostic_msgs__rosidl_typesupport_cpp
+        nav_msgs::nav_msgs__rosidl_typesupport_cpp
+        sensor_msgs::sensor_msgs__rosidl_typesupport_cpp
+        tf2_msgs::tf2_msgs__rosidl_typesupport_cpp
+    )
+    target_link_libraries(app PRIVATE rclcpp::rclcpp)
+endif()
 if(SCHLAM_TRACY_TRACK_ALLOCATIONS)
     target_sources(app PRIVATE src/tracy_setup.cpp)
 endif()
@@ -151,6 +168,7 @@ target_link_libraries(app PRIVATE ${PROJECT_NAME} ffmpeg::avutil)
 target_compile_definitions(app PRIVATE
     SCHLAM_DEFAULT_CONFIG_PATH="${PROJECT_SOURCE_DIR}/config/mav.yaml"
     SCHLAM_WITH_PANGOLIN=$<BOOL:${SCHLAM_WITH_PANGOLIN}>
+    SCHLAM_WITH_ROS2=$<BOOL:${SCHLAM_WITH_ROS2}>
 )
 
 if(SCHLAM_WITH_PANGOLIN)

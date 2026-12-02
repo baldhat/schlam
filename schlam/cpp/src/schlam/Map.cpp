@@ -39,6 +39,7 @@ MapPointId Map::addMapPoint(const Eigen::Vector3d& point, const std::shared_ptr<
     const auto pointId = nextMapPointId;
     mPoints.insert({pointId, MapPoint(point, descriptor, pointId, creatorId, mMapPointSettings)});
     nextMapPointId++;
+    ++mGeometryRevision;
     return pointId;
 }
 
@@ -61,6 +62,7 @@ KeyFrameId Map::addKeyFrame(const std::shared_ptr<Frame> &frame) {
     const auto keyFrameId = nextKeyFrameId;
     mKeyFrames.insert({keyFrameId, KeyFrame(keyFrameId, *frame)});
     nextKeyFrameId++;
+    ++mGeometryRevision;
     return keyFrameId;
 }
 
@@ -78,6 +80,26 @@ MapSnapshot Map::getSnapshot() const {
     return snapshot;
 }
 
+bool Map::tryGetGeometrySnapshot(MapGeometrySnapshot& snapshot) const {
+    std::unique_lock lock(mMutex, std::try_to_lock);
+    if (!lock.owns_lock() || snapshot.revision == mGeometryRevision) return false;
+
+    snapshot.points.clear();
+    snapshot.points.reserve(mPoints.size());
+    for (const auto& [id, point] : mPoints) {
+        const bool tracked = mTrackingTimestamp.has_value() && point.mLastTrackedGeneration == mTrackingGeneration;
+        snapshot.points.push_back({point.mPosition, tracked});
+    }
+    snapshot.keyFrames.clear();
+    snapshot.keyFrames.reserve(mKeyFrames.size());
+    for (const auto& [id, keyFrame] : mKeyFrames) {
+        snapshot.keyFrames.push_back({keyFrame.mTimestamp, keyFrame.mMapToCamera});
+    }
+    snapshot.revision = mGeometryRevision;
+    snapshot.trackingTimestamp = mTrackingTimestamp;
+    return true;
+}
+
 TrackingSnapshot Map::getTrackingSnapshot() const {
     ZoneScoped;
     std::lock_guard guard(mMutex);
@@ -89,9 +111,15 @@ TrackingSnapshot Map::getTrackingSnapshot() const {
     return snapshot;
 }
 
+MapCounts Map::getCounts() const {
+    std::lock_guard guard(mMutex);
+    return {mPoints.size(), mTrackedPointCount, mKeyFrames.size()};
+}
+
 void Map::updateMapPointPosition(MapPointId pointId, const Eigen::Vector3d& position) {
     std::lock_guard guard(mMutex);
     mPoints.at(pointId).mPosition = position;
+    ++mGeometryRevision;
 }
 
 void Map::updateKeyFramePose(KeyFrameId keyFrameId, const tft::RigidTransform3D& mapToCamera) {
@@ -100,21 +128,46 @@ void Map::updateKeyFramePose(KeyFrameId keyFrameId, const tft::RigidTransform3D&
     }
     std::lock_guard guard(mMutex);
     mKeyFrames.at(keyFrameId).mMapToCamera = std::make_shared<tft::RigidTransform3D>(mapToCamera);
+    ++mGeometryRevision;
 }
 
-void Map::applyTrackingSnapshot(const TrackingSnapshot& snapshot) {
+void Map::applyTrackingSnapshot(const TrackingSnapshot& snapshot, std::optional<utils::TTimestamp> timestamp) {
     ZoneScoped;
     std::lock_guard guard(mMutex);
+    if (timestamp) beginTrackingFrame(*timestamp);
     for (const auto& [pointId, obs] : snapshot.newObservations) {
-        if (mPoints.contains(pointId)) {
-            mPoints.at(pointId).addInlierObservation(obs.descriptor, obs.acceptedCameraCenter);
-        }
+        const auto point = mPoints.find(pointId);
+        if (point == mPoints.end()) continue;
+        point->second.addInlierObservation(obs.descriptor, obs.acceptedCameraCenter);
+        if (timestamp) markTracked(point->second);
     }
     for (const auto& [pointId, num] : snapshot.visibleInTracking) {
         if (mPoints.contains(pointId)) {
             mPoints.at(pointId).mVisibleInTracking = num;
         }
     }
+}
+
+void Map::setTrackedPoints(const utils::TTimestamp& timestamp, std::span<const MapPointId> points) {
+    std::lock_guard guard(mMutex);
+    beginTrackingFrame(timestamp);
+    for (const auto pointId : points) {
+        const auto point = mPoints.find(pointId);
+        if (point != mPoints.end()) markTracked(point->second);
+    }
+}
+
+void Map::beginTrackingFrame(const utils::TTimestamp& timestamp) {
+    mTrackingTimestamp = timestamp;
+    ++mTrackingGeneration;
+    mTrackedPointCount = 0;
+    ++mGeometryRevision;
+}
+
+void Map::markTracked(MapPoint& point) {
+    if (point.mLastTrackedGeneration == mTrackingGeneration) return;
+    point.mLastTrackedGeneration = mTrackingGeneration;
+    ++mTrackedPointCount;
 }
 
 
@@ -186,7 +239,11 @@ bool Map::removePoint(MapPointId pointId) {
         pointIds.erase(std::remove(pointIds.begin(), pointIds.end(), pointId), pointIds.end());
     }
 
+    if (mTrackingTimestamp && pointIt->second.mLastTrackedGeneration == mTrackingGeneration) {
+        --mTrackedPointCount;
+    }
     mPoints.erase(pointIt);
+    ++mGeometryRevision;
     return true;
 }
 

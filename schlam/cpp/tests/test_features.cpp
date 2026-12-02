@@ -306,6 +306,48 @@ TEST(MapPointTest, TrackingSnapshotOwnsTheStateItUsesForMatching) {
     EXPECT_FALSE(point.isViewDirectionCompatible(Eigen::Vector3d::Zero()));
 }
 
+TEST(MapPointTest, GeometrySnapshotReportsInliersFromTheLatestFrame) {
+    Map map("world");
+    const auto source = std::make_shared<KeyPoint>(describedKeyPoint(12, 20));
+    const auto first = map.addMapPoint(Eigen::Vector3d(0, 0, 5), source, 0);
+    const auto second = map.addMapPoint(Eigen::Vector3d(1, 0, 5), source, 0);
+    const auto initialTimestamp = utils::TTimestamp(std::chrono::seconds(1));
+    const std::array initialPoints{first, second};
+    map.setTrackedPoints(initialTimestamp, initialPoints);
+
+    MapGeometrySnapshot geometry;
+    ASSERT_TRUE(map.tryGetGeometrySnapshot(geometry));
+    ASSERT_EQ(geometry.points.size(), 2);
+    EXPECT_TRUE(geometry.points[0].tracked);
+    EXPECT_TRUE(geometry.points[1].tracked);
+    EXPECT_EQ(map.getCounts().trackedPoints, 2);
+    EXPECT_EQ(geometry.trackingTimestamp, initialTimestamp);
+
+    TrackingSnapshot tracking;
+    tracking.newObservations.emplace(second, Observation{source->getDescriptor(), Eigen::Vector3d::Zero()});
+    tracking.visibleInTracking.emplace(first, 1);
+    const auto acceptedTimestamp = initialTimestamp + std::chrono::milliseconds(10);
+    map.applyTrackingSnapshot(tracking, acceptedTimestamp);
+    ASSERT_TRUE(map.tryGetGeometrySnapshot(geometry));
+    EXPECT_FALSE(geometry.points[0].tracked);
+    EXPECT_TRUE(geometry.points[1].tracked);
+    EXPECT_EQ(map.getCounts().trackedPoints, 1);
+    EXPECT_EQ(geometry.trackingTimestamp, acceptedTimestamp);
+
+    const auto rejectedTimestamp = acceptedTimestamp + std::chrono::milliseconds(10);
+    map.setTrackedPoints(rejectedTimestamp);
+    ASSERT_TRUE(map.tryGetGeometrySnapshot(geometry));
+    EXPECT_FALSE(geometry.points[0].tracked);
+    EXPECT_FALSE(geometry.points[1].tracked);
+    EXPECT_EQ(map.getCounts().trackedPoints, 0);
+    EXPECT_EQ(geometry.trackingTimestamp, rejectedTimestamp);
+    EXPECT_FALSE(map.tryGetGeometrySnapshot(geometry));
+    map.setTrackedPoints(rejectedTimestamp, initialPoints);
+    ASSERT_TRUE(map.removePoint(first));
+    EXPECT_EQ(map.getCounts().points, 1);
+    EXPECT_EQ(map.getCounts().trackedPoints, 1);
+}
+
 TEST(MatcherTest, ViewingAngleGatesMatchesAndAcceptedVisibility) {
     cv::Mat image(100, 100, CV_8UC1, cv::Scalar(0));
     Eigen::Matrix3d intrinsics;

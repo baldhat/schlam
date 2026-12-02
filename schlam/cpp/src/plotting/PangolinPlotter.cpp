@@ -326,6 +326,11 @@ void PangolinPlotter::recordFrameTime(std::chrono::steady_clock::duration elapse
     }
 }
 
+void PangolinPlotter::updateStatus(const PlotterStatus& status) {
+    std::lock_guard guard(mStatusMutex);
+    mStatus = status;
+}
+
 void PangolinPlotter::resetCameraPaths(const Eigen::Vector3d& aReferencePosition) {
     std::lock_guard guard(mCameraVisualizationMutex);
     mGroundTruthCameraPath = {aReferencePosition};
@@ -557,8 +562,6 @@ void PangolinPlotter::drawMap(bool showMapPoints, bool showKeyFrameFrustums, boo
         mapToWorld = mMapToWorld;
         mapRevision = mMapRevision;
     }
-    mDisplayedKeyframeCount = snapshot.keyFrames.size();
-    mDisplayedMapPointCount = snapshot.points.size();
     if (mapRevision != mKeyFrameTextureMapRevision) {
         mKeyFrameTextures.clear();
         mKeyFrameTextureMapRevision = mapRevision;
@@ -768,6 +771,11 @@ void PangolinPlotter::showMatches() {
 }
 
 void PangolinPlotter::showStatus() {
+    PlotterStatus status;
+    {
+        std::lock_guard guard(mStatusMutex);
+        status = mStatus;
+    }
     std::string timestamp;
     {
         std::lock_guard guard(mTimestampMutex);
@@ -788,8 +796,12 @@ void PangolinPlotter::showStatus() {
     } else {
         frameTimeText << "-- ms";
     }
-    const std::string mapText = "Keyframes: " + std::to_string(mDisplayedKeyframeCount)
-        + "  Map points: " + std::to_string(mDisplayedMapPointCount);
+    std::string stateText = std::string(trackingStateName(status.state))
+        + "  Frame: " + std::to_string(status.processedFrames);
+    if (!timestamp.empty()) stateText += "  Time: " + timestamp;
+    const std::string mapText = "Tracked points: " + std::to_string(status.map.trackedPoints)
+        + "/" + std::to_string(status.map.points) + "  Matches: " + std::to_string(status.candidateMatches)
+        + "  Keyframes: " + std::to_string(status.map.keyFrames);
 
     glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_VIEWPORT_BIT);
     glMatrixMode(GL_PROJECTION);
@@ -802,7 +814,7 @@ void PangolinPlotter::showStatus() {
     drawRect(kSidebarWidth, 0, pangolin::DisplayBase().v.w - kSidebarWidth, 80,
              mTheme.statusBackground);
     setColor(mTheme.statusText);
-    if (!timestamp.empty()) pangolin::default_font().Text(timestamp).DrawWindow(kSidebarWidth + 10, 10);
+    pangolin::default_font().Text(stateText).DrawWindow(kSidebarWidth + 10, 10);
     pangolin::default_font().Text(frameTimeText.str()).DrawWindow(kSidebarWidth + 10, 32);
     pangolin::default_font().Text(mapText).DrawWindow(kSidebarWidth + 10, 54);
     glMatrixMode(GL_PROJECTION);
@@ -814,6 +826,10 @@ void PangolinPlotter::showStatus() {
 
 
 void PangolinPlotter::run() {
+    runUntilStopped(std::stop_token{});
+}
+
+void PangolinPlotter::runUntilStopped(std::stop_token stop) {
     pangolin::BindToContext("3D Visualizer");
     // enable depth
     glEnable(GL_DEPTH_TEST);
@@ -894,7 +910,7 @@ void PangolinPlotter::run() {
     // 3. Main loop
     double orbitAngle = 0.0;
     auto previousFrameTime = std::chrono::steady_clock::now();
-    while (!pangolin::ShouldQuit()) {
+    while (!stop.stop_requested() && !pangolin::ShouldQuit()) {
         const auto frameTime = std::chrono::steady_clock::now();
         const double elapsedSeconds = std::chrono::duration<double>(frameTime - previousFrameTime).count();
         previousFrameTime = frameTime;
