@@ -1,0 +1,8 @@
+dataset:
+  type: FFMPEGDataset
+  calibrationFile: ~/dev/slam/mono640/calibration.yaml
+  source: "pipe:0"
+
+plotter:
+  type: Ros2Plotter
+  zUp: false

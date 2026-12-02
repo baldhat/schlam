@@ -117,6 +117,16 @@ The worker publishes the latest frame at up to about 30 Hz and updated maps and 
 
 The Pangolin status bar and headless console also report tracking state, tracked and total map points, candidate matches, keyframes, and processed frames.
 
+### Live camera
+
+Install `ffmpeg` and `v4l-utils` on the camera host and build the headless app with `SCHLAM_WITH_ROS2=ON`. Use `v4l2-ctl --list-devices` and `v4l2-ctl -d /dev/video0 --list-formats-ext` to select a supported camera mode. Set `calibrationFile` in [config/camera.yaml](schlam/cpp/config/camera.yaml) to the camera calibration and use its resolution when starting the launcher.
+
+```bash
+./schlam/cpp/run-camera.sh 640x480 30 /dev/video0 mjpeg
+```
+
+The [launcher](schlam/cpp/run-camera.sh) uses the active ROS 2 environment, activates RoboStack from `~/dev/ros-jazzy/pixi.toml`, or sources `/opt/ros/jazzy/setup.bash`, in that order. It loads the Conan runtime and pipes the camera frames into Schlam without re-encoding. Start the visualizer with the same `ROS_DOMAIN_ID` and discovery range. The launcher defaults to `42` and `SUBNET`. Run it with `--help` to see the workspace, build, and config overrides.
+
 ### Run results
 
 `SchlamSystem::run()` returns an owned `SchlamResult` after queued local mapping work finishes:
