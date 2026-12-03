@@ -7,8 +7,14 @@
 
 #include <array>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
+
+#include <Eigen/Core>
 
 #include "MapTypes.h"
 
@@ -19,6 +25,10 @@ class KeyPoint;
 class QuadTreeNode;
 struct TrackingSnapshot;
 class KeyFrame;
+
+namespace cv {
+    class Mat;
+}
 
 namespace tft {
     class RigidTransform3D;
@@ -60,6 +70,11 @@ struct MapPointMatch {
     std::shared_ptr<KeyPoint> projectedFeature;
 };
 
+struct MapPoseRecovery {
+    std::shared_ptr<tft::RigidTransform3D> mapToCamera;
+    std::vector<MapPointMatch> inliers;
+};
+
 // Count projected points only after the frame pose has been accepted.
 void recordMapPointVisibility(TrackingSnapshot& snapshot, const Frame& frame,
                               const tft::RigidTransform3D& mapToCamera);
@@ -70,7 +85,18 @@ matchMapPointsByProjection(TrackingSnapshot& snapshot,
                           const std::shared_ptr<Frame>& frame,
                           const std::shared_ptr<tft::RigidTransform3D>& estimatedPose,
                           const std::shared_ptr<tft::Transformer>& aTransformer,
-                          const double aMaxDistance, const double aWindowSize);
+                          const double aMaxDistance, const double aWindowSize,
+                          std::span<const double> pyramidResizeFactors = {});
+
+// Estimate the map-to-camera pose from descriptor matches to recent landmarks.
+std::optional<MapPoseRecovery> recoverMapPose(
+    const TrackingSnapshot& snapshot, const Frame& frame, std::span<const MapPointId> candidates,
+    const std::string& cameraFrame, double maximumDistance, std::size_t minimumInliers);
+
+std::optional<MapPoseRecovery> recoverMapPoseByOpticalFlow(
+    const TrackingSnapshot& snapshot, const Frame& frame, const cv::Mat& previousImage,
+    std::span<const std::pair<MapPointId, Eigen::Vector2d>> observations,
+    const std::string& cameraFrame, std::size_t minimumInliers);
 
 
 // The returned mask follows ascending MapPointId order.

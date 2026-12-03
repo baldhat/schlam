@@ -84,6 +84,11 @@ protected:
     Eigen::Vector3d cameraOffset = Eigen::Vector3d::Zero();
     Eigen::Matrix3d cameraRotation = Eigen::Matrix3d::Identity();
 
+    void SetUp() override {
+        settings.imu.gyroPrediction = false;
+        settings.imu.metricInitialization = false;
+    }
+
     void addTranslatedTextureFrames(int count) {
         cv::Mat texture(256, 256, CV_8UC1);
         cv::RNG random(1234);
@@ -200,15 +205,15 @@ TEST_F(SchlamSystemResultTest, ImageOnlyStreamTracksFromOriginAndHandlesEndOfStr
 
 TEST_F(SchlamSystemResultTest, LostTrackingReturnsLastMapAndPathWithoutReadingAnotherFrame) {
     addTranslatedTextureFrames(2);
-    dataset->images.emplace_back(256, 256, CV_8UC1, cv::Scalar(0));
-    dataset->images.emplace_back(256, 256, CV_8UC1, cv::Scalar(0));
+    for (int i = 0; i < 6; ++i) dataset->images.emplace_back(256, 256, CV_8UC1, cv::Scalar(0));
+    settings.tracking.consecutiveMissesBeforeLost = 5;
     const auto result = run();
-    ASSERT_EQ(dataset->index, 3);
-    ASSERT_EQ(plotter->frames, 3);
+    ASSERT_EQ(dataset->index, 7);
+    ASSERT_EQ(plotter->frames, 7);
     EXPECT_FALSE(result.mapPoints.empty());
     ASSERT_EQ(result.predictedPath.size(), 2);
-    EXPECT_EQ(result.groundTruthPath.size(), 3);
-    EXPECT_EQ(result.processedFrames, 3);
+    EXPECT_EQ(result.groundTruthPath.size(), 7);
+    EXPECT_EQ(result.processedFrames, 7);
     EXPECT_EQ(result.finalTrackingState, TrackingState::LOST);
     EXPECT_EQ(result.predictedPath.back().timestamp, MemoryDataset::timestamp(1));
     EXPECT_NEAR(result.averageFrameRate, plotter->frames / plotter->processingSeconds, 1e-6);
@@ -277,6 +282,55 @@ TEST_F(SchlamSystemResultTest, BadGyroSeedFallsBackToVisualTracking) {
     EXPECT_TRUE(result.predictedPath.back().rotation.isIdentity(0.01));
 }
 
+TEST_F(SchlamSystemResultTest, VisualTrackingRetriesBeyondTheNormalProjectionWindow) {
+    addTranslatedTextureFrames(3);
+    const cv::Mat shift = (cv::Mat_<double>(2, 3) << 1, 0, -28, 0, 1, 0);
+    cv::warpAffine(dataset->images.front(), dataset->images.back(), shift, dataset->images.front().size());
+    settings.tracking.projectionWindowPixels = 5.0;
+
+    const auto result = run();
+    ASSERT_EQ(result.predictedPath.size(), 3);
+    EXPECT_EQ(result.finalTrackingState, TrackingState::TRACKING);
+    EXPECT_NEAR(result.predictedPath.back().position.x(), dataset->origin.x() + 0.28, 0.03);
+}
+
+TEST_F(SchlamSystemResultTest, TrackingRecoversAfterAnUnmatchableFrame) {
+    addTranslatedTextureFrames(4);
+    dataset->images[2] = cv::Mat(256, 256, CV_8UC1, cv::Scalar(0));
+
+    const auto result = run();
+    ASSERT_EQ(result.predictedPath.size(), 3);
+    EXPECT_EQ(result.finalTrackingState, TrackingState::TRACKING);
+    EXPECT_EQ(result.predictedPath[1].timestamp, MemoryDataset::timestamp(1));
+    EXPECT_EQ(result.predictedPath[2].timestamp, MemoryDataset::timestamp(3));
+    EXPECT_EQ(result.processedFrames, 4);
+}
+
+TEST_F(SchlamSystemResultTest, TrackingRecoversFromRecentLandmarksAfterAProjectionMiss) {
+    addTranslatedTextureFrames(4);
+    dataset->images[2] = cv::Mat(256, 256, CV_8UC1, cv::Scalar(0));
+    const cv::Mat shift = (cv::Mat_<double>(2, 3) << 1, 0, -55, 0, 1, 0);
+    cv::warpAffine(dataset->images.front(), dataset->images.back(), shift, dataset->images.front().size());
+    settings.tracking.projectionWindowPixels = 5.0;
+
+    const auto result = run();
+    ASSERT_EQ(result.predictedPath.size(), 3);
+    EXPECT_EQ(result.predictedPath.back().timestamp, MemoryDataset::timestamp(3));
+    EXPECT_NEAR(result.predictedPath.back().position.x(), dataset->origin.x() + 0.55, 0.06);
+}
+
+TEST_F(SchlamSystemResultTest, TrackingRecoversWithOpticalFlowOnTheFirstProjectionMiss) {
+    addTranslatedTextureFrames(4);
+    const cv::Mat shift = (cv::Mat_<double>(2, 3) << 1, 0, -53, 0, 1, 0);
+    cv::warpAffine(dataset->images.front(), dataset->images.back(), shift, dataset->images.front().size());
+    settings.tracking.projectionWindowPixels = 5.0;
+
+    const auto result = run();
+    ASSERT_EQ(result.predictedPath.size(), 4);
+    EXPECT_EQ(result.predictedPath.back().timestamp, MemoryDataset::timestamp(3));
+    EXPECT_NEAR(result.predictedPath.back().position.x(), dataset->origin.x() + 0.53, 0.05);
+}
+
 TEST_F(SchlamSystemResultTest, MetricInitializationNeverSeedsFromGroundTruth) {
     addTranslatedTextureFrames(3);
     addImuSamples(100, Eigen::Vector3d::Zero());
@@ -289,5 +343,17 @@ TEST_F(SchlamSystemResultTest, MetricInitializationNeverSeedsFromGroundTruth) {
     EXPECT_TRUE(result.predictedPath.front().position.isZero());
     EXPECT_TRUE(result.predictedPath.front().rotation.isIdentity());
     EXPECT_TRUE(result.groundTruthPath.front().position.isApprox(dataset->origin));
+}
+
+TEST_F(SchlamSystemResultTest, ImuOptionsKeepGroundTruthSeedOnDatasetWithoutImu) {
+    addTranslatedTextureFrames(3);
+    settings.imu.gyroPrediction = true;
+    settings.imu.metricInitialization = true;
+
+    const auto result = run();
+    ASSERT_EQ(result.predictedPath.size(), 3);
+    EXPECT_TRUE(result.predictedPath.front().position.isApprox(dataset->origin));
+    EXPECT_FALSE(result.imuInitialization);
+    EXPECT_EQ(result.inertialOptimizations, 0);
 }
 }  // namespace

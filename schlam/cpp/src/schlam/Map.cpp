@@ -44,9 +44,9 @@ MapPointId Map::addMapPoint(const Eigen::Vector3d& point, const std::shared_ptr<
 }
 
 KeyFrameId Map::addKeyFrame(const std::shared_ptr<Frame>& frame,
-                            const std::vector<MapPointMatch> matches,
-                            const std::vector<bool> inliers) {
-    auto keyFrameId = addKeyFrame(frame);
+                            const std::vector<MapPointMatch>& matches, const std::vector<bool>& inliers,
+                            std::optional<KeyFrameInertialData> inertial) {
+    auto keyFrameId = addKeyFrame(frame, std::move(inertial));
     for (std::size_t j = 0; j < matches.size(); ++j) {
         if (!inliers[j]) continue;
 
@@ -57,13 +57,38 @@ KeyFrameId Map::addKeyFrame(const std::shared_ptr<Frame>& frame,
     return keyFrameId;
 }
 
-KeyFrameId Map::addKeyFrame(const std::shared_ptr<Frame> &frame) {
+KeyFrameId Map::addKeyFrame(const std::shared_ptr<Frame>& frame, std::optional<KeyFrameInertialData> inertial) {
     std::lock_guard guard(mMutex);
     const auto keyFrameId = nextKeyFrameId;
-    mKeyFrames.insert({keyFrameId, KeyFrame(keyFrameId, *frame)});
+    mKeyFrames.insert({keyFrameId, KeyFrame(keyFrameId, *frame, std::move(inertial))});
     nextKeyFrameId++;
     ++mGeometryRevision;
     return keyFrameId;
+}
+
+void Map::setInertialCalibration(InertialCalibration calibration) {
+    std::lock_guard guard(mMutex);
+    mInertialCalibration.emplace(std::move(calibration));
+}
+
+std::optional<InertialKeyFrameEstimate> Map::getInertialKeyFrame(KeyFrameId id) const {
+    std::lock_guard guard(mMutex);
+    const auto frame = mKeyFrames.find(id);
+    if (frame == mKeyFrames.end() || !frame->second.mInertial) return std::nullopt;
+    const auto& keyframe = frame->second;
+    return InertialKeyFrameEstimate{id, keyframe.mTimestamp, keyframe.mMapToCamera, keyframe.mInertial->state};
+}
+
+std::optional<InertialKeyFrameEstimate> Map::getLatestOptimizedInertialKeyFrame() const {
+    std::lock_guard guard(mMutex);
+    if (!mLatestOptimizedInertialKeyFrame) return std::nullopt;
+    const auto& keyframe = mKeyFrames.at(*mLatestOptimizedInertialKeyFrame);
+    return InertialKeyFrameEstimate{keyframe.mId, keyframe.mTimestamp, keyframe.mMapToCamera, keyframe.mInertial->state};
+}
+
+std::size_t Map::inertialOptimizationCount() const {
+    std::lock_guard guard(mMutex);
+    return mInertialOptimizationCount;
 }
 
 MapSnapshot Map::getSnapshot() const {
@@ -106,7 +131,20 @@ TrackingSnapshot Map::getTrackingSnapshot() const {
     TrackingSnapshot snapshot;
     snapshot.frame = mFrame;
     for (const auto& [id, point] : mPoints) {
-        snapshot.mapPoints.emplace_hint(snapshot.mapPoints.end(), id, point.trackingState());
+        auto trackingPoint = point.trackingState();
+        if (!point.mObservations.empty()) {
+            auto reference = point.mObservations.find(point.mCreatorId);
+            if (reference == point.mObservations.end()) {
+                reference = std::min_element(point.mObservations.begin(), point.mObservations.end(),
+                    [](const auto& first, const auto& second) { return first.first < second.first; });
+            }
+            const auto& keyframe = mKeyFrames.at(reference->first);
+            const auto& pose = *keyframe.mMapToCamera;
+            const double distance = (pose.mRotation * point.mPosition + pose.mTranslation).norm();
+            trackingPoint.mScaleReference = LandmarkScaleReference{
+                distance, keyframe.mKeyPoints.at(reference->second)->getLevel()};
+        }
+        snapshot.mapPoints.emplace_hint(snapshot.mapPoints.end(), id, std::move(trackingPoint));
     }
     return snapshot;
 }

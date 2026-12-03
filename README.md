@@ -86,24 +86,39 @@ With no argument, `app` uses `config/mav.yaml`. Edit `dataset.sequence` in the s
 
 ### EuRoC IMU
 
-Add these settings to a MAV config to enable gyro-assisted projection matching and
-one-time metric initialization:
+Add these settings to a MAV config to enable gyro-assisted projection matching,
+metric initialization, and visual–inertial local bundle adjustment:
 
 ```yaml
 imu:
   gyroPrediction: true
   metricInitialization: true
+  bundleAdjustment: true
+  localKeyframes: 6
   maximumSampleGapMs: 25.0
 ```
 
-Both features are off by default and can be enabled independently. Gyro prediction
+Gyro prediction and metric initialization can be enabled independently. Gyro prediction
 falls back to the visual motion model if samples have a gap or the predicted pose
 fails to yield enough inliers. Metric initialization uses an initial window of
 visual poses and IMU measurements to recover scale, gravity, velocity, and bias.
 In this mode, ground truth is reserved for visualization and evaluation. Until
 the initializer succeeds, tracking uses visual map units. Once it succeeds, the
-returned map and path use meters and validation uses SE(3) alignment. Local
-bundle adjustment uses visual reprojection errors.
+returned map and path use meters and validation uses SE(3) alignment. Local bundle
+adjustment combines visual reprojection with preintegrated IMU measurements
+between consecutive keyframes. Tracking uses the refined gyro bias for rotation
+prediction and can retry matching with a pose propagated from the optimized
+velocity and biases. An IMU gap breaks the chain. Set `bundleAdjustment: false`
+for metric initialization with visual-only bundle adjustment.
+Datasets without IMU data, including KITTI Odometry, use visual tracking and
+their normal pose initialization even if the IMU options are enabled.
+Projection matching uses each landmark's reference distance and ORB octave to
+predict its scale, filter candidate octaves, and adjust the search radius.
+When projection matching fails, tracking can recover landmarks using optical flow
+from the last accepted image or descriptor matching against the map. A recovered
+pose must pass geometric verification. The setting
+`tracking.consecutiveMissesBeforeLost` controls how many consecutive missed frames
+can accumulate before the tracker enters `LOST` when matches remain insufficient.
 
 ### ROS 2 plotter
 

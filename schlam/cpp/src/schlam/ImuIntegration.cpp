@@ -22,6 +22,12 @@ bool finite(const ImuSample& sample) {
 
 }  // namespace
 
+bool ImuNoise::valid() const {
+    const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
+    return positive(gyroDensity) && positive(accelerometerDensity) &&
+           positive(gyroRandomWalk) && positive(accelerometerRandomWalk);
+}
+
 ImuSynchronizer::ImuSynchronizer(double maximumGapMs) : maximumGapSeconds_(maximumGapMs / 1000.0) {
     if (!std::isfinite(maximumGapMs) || maximumGapMs <= 0.0) {
         throw std::invalid_argument("imu.maximumSampleGapMs must be positive and finite");
@@ -32,6 +38,11 @@ std::vector<ImuSample> ImuSynchronizer::advanceTo(DatasetInterface& dataset, uti
     const auto readNext = [&] {
         after_ = dataset.getNextIMUData();
         eof_ = !after_;
+        if (after_ && !noise_) {
+            const ImuNoise calibration{after_->mGyroscopeNoiseDensity, after_->mAccelerometerNoiseDensity,
+                                       after_->mGyroscopeRandomWalk, after_->mAccelerometerRandomWalk};
+            if (calibration.valid()) noise_ = calibration;
+        }
     };
     if (!after_ && !eof_) readNext();
 

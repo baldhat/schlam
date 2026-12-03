@@ -88,6 +88,7 @@ Config ConfigParser::load(const std::filesystem::path& path) {
     n.reset(section(root, "tracking"));
     read(n, "matchHammingDistance", c.tracking.matchHammingDistance); read(n, "projectionWindowPixels", c.tracking.projectionWindowPixels);
     read(n, "minimumPoseInliers", c.tracking.minimumPoseInliers); read(n, "minimumMatchesBeforeLost", c.tracking.minimumMatchesBeforeLost);
+    read(n, "consecutiveMissesBeforeLost", c.tracking.consecutiveMissesBeforeLost);
     n.reset(section(root, "mapPoints"));
     read(n, "maximumViewingAngleDegrees", c.mapPoints.maximumViewingAngleDegrees); read(n, "descriptorHistorySize", c.mapPoints.descriptorHistorySize);
     read(n, "minimumVisibilityCount", c.mapPoints.minimumVisibilityCount); read(n, "minimumTrackingSuccessRate", c.mapPoints.minimumTrackingSuccessRate);
@@ -107,6 +108,8 @@ Config ConfigParser::load(const std::filesystem::path& path) {
     n.reset(section(root, "imu"));
     read(n, "gyroPrediction", c.imu.gyroPrediction);
     read(n, "metricInitialization", c.imu.metricInitialization);
+    read(n, "bundleAdjustment", c.imu.bundleAdjustment);
+    read(n, "localKeyframes", c.imu.localKeyframes);
     read(n, "maximumSampleGapMs", c.imu.maximumSampleGapMs);
     return c;
 }

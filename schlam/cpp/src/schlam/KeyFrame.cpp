@@ -24,9 +24,10 @@ std::vector<OrbDescriptor::Words> packOrbDescriptors(const std::vector<std::shar
 
 KeyFrame::KeyFrame(
   const KeyFrameId id,
-  const Frame& frame)
+  const Frame& frame, std::optional<KeyFrameInertialData> inertial)
       : mId(id), mTimestamp(frame.mTimestamp), mIntrinsics(frame.mIntrinsics), mKeypointTree(frame.mKeypointTree)
-      , mKeyPoints(mKeypointTree->getFeatures()), mMapToCamera(frame.mMapToCamera), mImageData(frame.mImage)
+      , mKeyPoints(mKeypointTree->getFeatures()), mMapToCamera(frame.mMapToCamera)
+      , mInertial(std::move(inertial)), mImageData(frame.mImage)
       , mOrbDescriptors(packOrbDescriptors(mKeyPoints)) {
     mObservedPointByFeature.resize(mKeyPoints.size());
 }

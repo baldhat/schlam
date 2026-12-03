@@ -5,10 +5,3 @@ dataset:
 plotter:
   type: PangolinPlotter
   zUp: true
-
-imu:
-  gyroPrediction: true
-  metricInitialization: true
-
-#features:
-#  count: 500

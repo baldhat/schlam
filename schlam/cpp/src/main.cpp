@@ -20,8 +20,11 @@ int main(int argc, char** argv) try {
     if (result.imuInitialization) {
         std::cout << "IMU initialization: " << result.imuInitialization->scale
                   << " meters per visual map unit." << std::endl;
-    } else if (settings.imu.metricInitialization) {
-        std::cout << "IMU metric initialization did not converge. The trajectory uses visual map units." << std::endl;
+    } else if (settings.imu.metricInitialization && app.dataset->hasIMU()) {
+        std::cout << "IMU metric initialization did not converge." << std::endl;
+    }
+    if (settings.imu.metricInitialization && settings.imu.bundleAdjustment && app.dataset->hasIMU()) {
+        std::cout << "Visual-inertial local optimizations: " << result.inertialOptimizations << std::endl;
     }
 
     int exitCode = 0;

@@ -6,11 +6,14 @@
 #define SCHLAM_SCHLAMSYSTEM_H
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <boost/thread/concurrent_queues/sync_bounded_queue.hpp>
 #include <Eigen/Eigen>
+#include <opencv2/core/mat.hpp>
 
 #include "ImuInitializer.h"
+#include "ImuPreintegration.h"
 #include "MapTypes.h"
 #include "Ransac.h"
 #include "TrackingState.hpp"
@@ -61,6 +64,7 @@ struct SchlamResult {
     std::size_t processedFrames{0};
     TrackingState finalTrackingState{TrackingState::INITIALIZING};
     std::optional<ImuInitialization> imuInitialization;
+    std::size_t inertialOptimizations{0};
 };
 
 class SchlamSystem {
@@ -89,6 +93,10 @@ private:
     GyroRotationPredictor gyroPredictor_;
     ImuInitializer imuInitializer_;
     std::optional<ImuInitialization> imuInitialization_;
+    std::optional<Eigen::Vector3d> gravityInMap_;
+    std::optional<KeyFrameId> lastInertialKeyFrame_;
+    std::optional<utils::TTimestamp> lastInertialKeyFrameTime_;
+    std::vector<ImuSample> imuHistory_;
 
     std::unique_ptr<Map> map_;
     std::vector<PredictedPose> predictedPath_;
@@ -99,6 +107,9 @@ private:
     std::shared_ptr<tft::RigidTransform3D> cameraToGroundTruthBody_;
     std::shared_ptr<tft::RigidTransform3D> cameraToIMU_;
     std::uint32_t framesSinceLastKeyframe_{0};
+    std::size_t consecutiveTrackingMisses_{0};
+    cv::Mat lastTrackedImage_;
+    std::vector<std::pair<MapPointId, Eigen::Vector2d>> lastTrackedLandmarks_;
     TrackingState state_{TrackingState::INITIALIZING};
     std::thread localMappingThread_;
     std::atomic_bool localMappingIdle_{false};
@@ -117,6 +128,15 @@ private:
     bool waitingForMetricInitialization() const;
     void startLocalMapping();
     void applyImuInitialization(ImuInitialization initialization);
+    void appendImuHistory(std::span<const ImuSample> samples);
+    std::span<const ImuSample> imuInterval(utils::TTimestamp start, utils::TTimestamp end) const;
+    struct InertialPrediction {
+        std::shared_ptr<tft::RigidTransform3D> cameraToWorld;
+        InertialState state;
+    };
+    std::optional<InertialPrediction> predictWithImu(utils::TTimestamp timestamp);
+    void addTrackingKeyFrame(const std::shared_ptr<Frame>& frame, const std::vector<MapPointMatch>& matches,
+                             const std::vector<bool>& inliers, const std::optional<InertialPrediction>& prediction);
 
     bool scaleToBaseline(
         std::shared_ptr<tft::RigidTransform3D> referenceGTCameraPose,

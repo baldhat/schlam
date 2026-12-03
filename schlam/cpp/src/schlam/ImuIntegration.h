@@ -18,12 +18,22 @@ struct ImuSample {
     Eigen::Vector3d specificForce;
 };
 
+struct ImuNoise {
+    double gyroDensity;
+    double accelerometerDensity;
+    double gyroRandomWalk;
+    double accelerometerRandomWalk;
+
+    bool valid() const;
+};
+
 class ImuSynchronizer {
 public:
     explicit ImuSynchronizer(double maximumGapMs);
 
     // Both endpoints are at image time. An empty interval indicates missing coverage.
     std::vector<ImuSample> advanceTo(DatasetInterface& dataset, utils::TTimestamp timestamp);
+    const std::optional<ImuNoise>& noise() const { return noise_; }
 
 private:
     double maximumGapSeconds_;
@@ -31,6 +41,7 @@ private:
     std::shared_ptr<IMUData> before_;
     std::shared_ptr<IMUData> after_;
     std::optional<ImuSample> previousBoundary_;
+    std::optional<ImuNoise> noise_;
 };
 
 class GyroRotationPredictor {

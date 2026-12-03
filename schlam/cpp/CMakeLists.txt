@@ -98,6 +98,7 @@ add_library(${PROJECT_NAME} SHARED
     src/schlam/MotionModel.h
     src/schlam/ImuIntegration.cpp
     src/schlam/ImuInitializer.cpp
+    src/schlam/ImuPreintegration.cpp
     src/schlam/KeyFrame.cpp
     src/schlam/KeyFrame.h
     src/plotting/IPlotter.hpp
@@ -110,6 +111,7 @@ add_library(${PROJECT_NAME} SHARED
     src/schlam/helpers/Profiler.cpp
     src/schlam/helpers/Profiler.h
     src/schlam/optimization/CovisibilityHelpers.cpp
+    src/schlam/optimization/ImuGraph.cpp
     src/schlam/optimization/CovisibilityHelpers.h
         src/schlam/feature_detection/IFeatureExtractor.h
         src/schlam/feature_detection/IDescriptor.h

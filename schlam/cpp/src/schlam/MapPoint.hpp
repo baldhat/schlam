@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 
 #include <Eigen/Core>
@@ -15,6 +16,11 @@
 #include "config/Config.hpp"
 #include "feature_detection/IDescriptor.h"
 
+struct LandmarkScaleReference {
+    double distance;
+    std::uint8_t octave;
+};
+
 struct TrackingMapPoint {
     Eigen::Vector3d mPosition;
     DescriptorPtr mDescriptor;
@@ -22,6 +28,7 @@ struct TrackingMapPoint {
     std::uint64_t mVisibleInTracking;
     Eigen::Vector3d mViewingDirectionSum;
     double mMaximumViewingAngleDegrees;
+    std::optional<LandmarkScaleReference> mScaleReference;
 
     bool isViewDirectionCompatible(const Eigen::Vector3d& cameraCenter) const;
 };

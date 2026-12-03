@@ -8,6 +8,7 @@
 #include "../KeyPoint.h"
 #include "config/Config.hpp"
 
+#include <atomic>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -73,11 +74,13 @@ public:
     // Bounds the local poses and fixed anchors; skips problems without a monocular scale anchor.
     bool optimizeCovisibilityGraph(Map* map, KeyFrame& keyframe,
                                   std::size_t maxNumVariable = 20, std::size_t maxNumFixed = 40);
+    bool optimizeCovisibilityGraph(Map* map, KeyFrameId keyframeId,
+                                  std::size_t maxNumVariable = 20, std::size_t maxNumFixed = 40);
 
     void stopCovisibility();
 
-    bool stopCovisibility_{false};
 private:
+    std::atomic_bool stopCovisibility_{false};
     schlam::config::Optimizer mSettings;
 };
 

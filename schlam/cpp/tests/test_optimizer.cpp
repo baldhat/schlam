@@ -454,7 +454,7 @@ protected:
         for (int camera = 0; camera < 4; ++camera) {
             cv::Mat image(480, 640, CV_8UC1, cv::Scalar(0));
             auto imageData = std::make_shared<ImageData>(
-                utils::TTimestamp(std::chrono::milliseconds(camera)), image, intrinsics, "camera");
+                utils::TTimestamp(std::chrono::milliseconds(200 * camera)), image, intrinsics, "camera");
             auto frame = std::make_shared<Frame>(imageData);
             frame->mMapToCamera = std::make_shared<tft::RigidTransform3D>(
                 "map", "camera", Eigen::Matrix3d::Identity(),
@@ -475,6 +475,22 @@ protected:
             const auto pointId = map.addMapPoint(positions[i], features[i], frameIds[0]);
             pointIds.push_back(pointId);
             for (const auto frameId : frameIds) map.addObservation(frameId, i, pointId);
+        }
+    }
+
+    void addInertialChain() {
+        auto cameraToImu = tft::RigidTransform3D::identity("camera", "imu");
+        map.setInertialCalibration({*cameraToImu, Eigen::Vector3d(0, 0, -9.81), {0.001, 0.01, 0.0001, 0.001}, 3});
+        for (std::size_t i = 0; i < frameIds.size(); ++i) {
+            auto& keyframe = map.mKeyFrames.at(frameIds[i]);
+            keyframe.mInertial = KeyFrameInertialData{{{1.2, 0.14, 0}, {}}, std::nullopt};
+            if (i == 0) continue;
+            const auto& previous = map.mKeyFrames.at(frameIds[i - 1]);
+            ImuKeyFrameLink link{previous.mId, {}};
+            for (auto time = previous.mTimestamp; time <= keyframe.mTimestamp; time += std::chrono::milliseconds(5)) {
+                link.samples.push_back({time, Eigen::Vector3d(0.012, -0.008, 0.015), Eigen::Vector3d(0, 0, 9.81)});
+            }
+            keyframe.mInertial->incoming = std::move(link);
         }
     }
 };
@@ -504,6 +520,27 @@ TEST_F(CovisibilityOptimizerTest, InitialObservationsSeedViewingDirection) {
     const Eigen::Vector3d firstCameraCenter = Eigen::Vector3d::Zero();
     EXPECT_TRUE(point.isViewDirectionCompatible(firstCameraCenter));
     EXPECT_FALSE(point.isViewDirectionCompatible(2.0 * point.mPosition - firstCameraCenter));
+}
+
+TEST_F(CovisibilityOptimizerTest, TrackingSnapshotUsesUpdatedReferenceDistanceAndOctave) {
+    const auto id = pointIds.front();
+    const auto creator = frameIds.front();
+    const auto& keyframe = map.mKeyFrames.at(creator);
+    keyframe.mKeyPoints.at(map.mPoints.at(id).mObservations.at(creator))->setLevel(2);
+    const auto initial = map.getTrackingSnapshot().mapPoints.at(id).mScaleReference;
+    ASSERT_TRUE(initial);
+    EXPECT_EQ(initial->octave, 2);
+    EXPECT_NEAR(initial->distance, map.mPoints.at(id).mPosition.norm(), 1e-12);
+
+    map.updateMapPointPosition(id, Eigen::Vector3d(0, 0, 7));
+    map.updateKeyFramePose(creator, tft::RigidTransform3D(
+        "map", "camera", Eigen::Matrix3d::Identity(), Eigen::Vector3d(0, 0, -1)));
+    EXPECT_NEAR(map.getTrackingSnapshot().mapPoints.at(id).mScaleReference->distance, 6.0, 1e-12);
+    map.scaleGeometry(2.0);
+    const auto rescaled = map.getTrackingSnapshot().mapPoints.at(id).mScaleReference;
+    ASSERT_TRUE(rescaled);
+    EXPECT_NEAR(rescaled->distance, 12.0, 1e-12);
+    EXPECT_EQ(rescaled->octave, 2);
 }
 
 TEST_F(CovisibilityOptimizerTest, RemovingPointClearsFeaturesAndSharedCounts) {
@@ -625,10 +662,40 @@ TEST_F(CovisibilityOptimizerTest, SelectedReferenceNeighborRemainsFixed) {
     EXPECT_TRUE(map.mKeyFrames.at(frameIds[2]).mMapToCamera->matrix().isApprox(fixed2, 0));
 }
 
+TEST_F(CovisibilityOptimizerTest, InertialWindowRefinesPoseVelocityAndGyroBias) {
+    addInertialChain();
+    const auto beforeAnchor = map.mKeyFrames.at(frameIds[1]).mMapToCamera->matrix();
+    const auto beforeBoundary = map.mKeyFrames.at(frameIds[0]).mMapToCamera->matrix();
+    const Eigen::Vector3d expectedTranslation(-0.9, 0, 0);
+    const Eigen::Vector3d initialTranslation(-0.95, 0.03, 0);
+    map.updateKeyFramePose(frameIds[3], tft::RigidTransform3D("map", "camera",
+        Eigen::AngleAxisd(0.02, Eigen::Vector3d::UnitY()).toRotationMatrix(), initialTranslation));
+
+    ASSERT_TRUE(optimizer.optimizeCovisibilityGraph(&map, frameIds[3], 3, 2));
+    ASSERT_EQ(map.inertialOptimizationCount(), 1);
+    const auto optimized = map.getLatestOptimizedInertialKeyFrame();
+    ASSERT_TRUE(optimized);
+    EXPECT_EQ(optimized->id, frameIds[3]);
+    EXPECT_LT((optimized->mapToCamera->mTranslation - expectedTranslation).norm(),
+              0.6 * (initialTranslation - expectedTranslation).norm());
+    EXPECT_LT((optimized->state.velocity - Eigen::Vector3d(1.5, 0, 0)).norm(), 0.16);
+    EXPECT_LT((optimized->state.bias.gyro - Eigen::Vector3d(0.012, -0.008, 0.015)).norm(), 0.014);
+    EXPECT_TRUE(map.mKeyFrames.at(frameIds[1]).mMapToCamera->matrix().isApprox(beforeAnchor, 0));
+    EXPECT_TRUE(map.mKeyFrames.at(frameIds[0]).mMapToCamera->matrix().isApprox(beforeBoundary, 0));
+}
+
+TEST_F(CovisibilityOptimizerTest, MissingInertialIntervalUsesVisualAdjustment) {
+    addInertialChain();
+    map.mKeyFrames.at(frameIds[3]).mInertial->incoming->samples.pop_back();
+    ASSERT_TRUE(optimizer.optimizeCovisibilityGraph(&map, frameIds[3], 1, 2));
+    EXPECT_EQ(map.inertialOptimizationCount(), 0);
+    EXPECT_FALSE(map.getLatestOptimizedInertialKeyFrame());
+}
+
 TEST_F(CovisibilityOptimizerTest, FinalFullMapPassRemovesOutlierPointsAndTheirObservations) {
     cv::Mat image(480, 640, CV_8UC1, cv::Scalar(0));
     auto imageData = std::make_shared<ImageData>(
-        utils::TTimestamp(std::chrono::milliseconds(4)), image, intrinsics, "camera");
+        utils::TTimestamp(std::chrono::milliseconds(800)), image, intrinsics, "camera");
     auto fifthFrame = std::make_shared<Frame>(imageData);
     fifthFrame->mMapToCamera = std::make_shared<tft::RigidTransform3D>(
         "map", "camera", Eigen::Matrix3d::Identity(), Eigen::Vector3d(-1.2, 0, 0));

@@ -13,11 +13,13 @@
 #include <stdexcept>
 
 #include <g2o/core/base_unary_edge.h>
+#include <g2o/core/hyper_graph_action.h>
 #include <g2o/core/optimization_algorithm_factory.h>
 #include <g2o/types/sba/types_six_dof_expmap.h>
 #include <tracy/Tracy.hpp>
 
 #include "CovisibilityHelpers.h"
+#include "ImuGraph.h"
 #include "../KeyFrame.h"
 #include "../Map.h"
 #include "../MapPoint.hpp"
@@ -30,6 +32,20 @@ G2O_USE_OPTIMIZATION_LIBRARY(eigen);
 G2O_USE_OPTIMIZATION_LIBRARY(dense);
 
 namespace {
+class StopLocalOptimization : public g2o::HyperGraphAction {
+public:
+    explicit StopLocalOptimization(const std::atomic_bool& requested) : requested_(requested) {}
+    g2o::HyperGraphAction* operator()(const g2o::HyperGraph*, Parameters*) override {
+        stop = requested_.load(std::memory_order_relaxed);
+        return this;
+    }
+
+    bool stop = false;  // Read and written only by g2o's mapping thread.
+
+private:
+    const std::atomic_bool& requested_;
+};
+
 // The reference pose is fixed at identity, so ||t|| is the camera baseline.
 // One scalar constraint removes scale freedom without fixing its direction.
 class EdgeBaselineLength : public g2o::BaseUnaryEdge<1, double, g2o::VertexSE3Expmap> {
@@ -469,26 +485,63 @@ bool Optimizer::optimizeFullMap(Map* map, bool removeOutlierPoints) {
 
 
 bool Optimizer::optimizeCovisibilityGraph(Map* map, KeyFrame& keyframe, std::size_t maxNumVariable, std::size_t maxNumFixed) {
+    return optimizeCovisibilityGraph(map, keyframe.mId, maxNumVariable, maxNumFixed);
+}
+
+bool Optimizer::optimizeCovisibilityGraph(Map* map, KeyFrameId keyframeId,
+                                         std::size_t maxNumVariable, std::size_t maxNumFixed) {
     ZoneScoped;
-    if (!map || maxNumVariable == 0 || maxNumFixed < 2 ||
-        !map->mKeyFrames.contains(keyframe.mId)) return false;
+    if (!map || maxNumVariable == 0) return false;
+    std::unique_lock mapLock(map->mMutex);
+    const auto keyframeIt = map->mKeyFrames.find(keyframeId);
+    if (keyframeIt == map->mKeyFrames.end()) return false;
+    const auto& keyframe = keyframeIt->second;
+    const auto calibration = map->mInertialCalibration;
+    std::vector<InertialGraphFrame> inertialFrames;
+    if (calibration && calibration->windowKeyframes >= 2 && keyframe.mInertial) {
+        const auto maximumLinks = std::min(maxNumVariable, calibration->windowKeyframes - 1);
+        const KeyFrame* current = &keyframe;
+        while (inertialFrames.size() < maximumLinks && current->mInertial->incoming) {
+            const auto& link = *current->mInertial->incoming;
+            const auto previous = map->mKeyFrames.find(link.previous);
+            if (previous == map->mKeyFrames.end() || previous->first >= current->mId ||
+                !previous->second.mInertial || link.samples.size() < 2 ||
+                link.samples.front().timestamp != previous->second.mTimestamp ||
+                link.samples.back().timestamp != current->mTimestamp) break;
+            auto delta = preintegrateImu(link.samples, previous->second.mInertial->state.bias, calibration->noise);
+            if (!delta) break;
+            inertialFrames.push_back({current->mId, current->mInertial->state, std::move(delta)});
+            current = &previous->second;
+        }
+        if (!inertialFrames.empty()) {
+            inertialFrames.push_back({current->mId, current->mInertial->state, std::nullopt});
+            std::reverse(inertialFrames.begin(), inertialFrames.end());
+        }
+    }
+    const bool inertial = !inertialFrames.empty();
+    if (!inertial && maxNumFixed < 2) return false;
+    if (inertial) stopCovisibility_.store(false, std::memory_order_relaxed);
 
-    auto neighbors = getCovisibilityNeighbors(map, keyframe.mId, maxNumVariable - 1, mSettings.localMinimumSharedPoints);
+    std::set<KeyFrameId> localFrames;
+    if (inertial) {
+        for (const auto& frame : inertialFrames) localFrames.insert(frame.id);
+    } else {
+        localFrames.insert(keyframeId);
+        const auto neighbors = getCovisibilityNeighbors(map, keyframeId, maxNumVariable - 1, mSettings.localMinimumSharedPoints);
+        for (const auto& [neighborId, count] : neighbors) localFrames.insert(neighborId);
+    }
 
-    std::set<KeyFrameId> localFrames{keyframe.mId};
-    std::set<MapPointId> candidatePoints(keyframe.mObservedPoints.begin(), keyframe.mObservedPoints.end());
-
-    for (const auto& [neighborId, count] : neighbors) {
-        localFrames.insert(neighborId);
-        const auto& neighbor = map->mKeyFrames.at(neighborId);
-        candidatePoints.insert(neighbor.mObservedPoints.begin(), neighbor.mObservedPoints.end());
+    std::set<MapPointId> candidatePoints;
+    for (const auto frameId : localFrames) {
+        const auto& frame = map->mKeyFrames.at(frameId);
+        candidatePoints.insert(frame.mObservedPoints.begin(), frame.mObservedPoints.end());
     }
 
     // A boundary frame's score is the number of candidate points it observes.
     std::unordered_map<KeyFrameId, std::uint32_t> boundaryVotes;
     for (const auto pointId : candidatePoints) {
         for (const auto& [frameId, featureIndex] : map->mPoints.at(pointId).mObservations) {
-            if (!localFrames.contains(frameId)) ++boundaryVotes[frameId];
+            if (!localFrames.contains(frameId) && (!inertial || frameId < keyframeId)) ++boundaryVotes[frameId];
         }
     }
     std::vector<Neighbor> boundaryCandidates(boundaryVotes.begin(), boundaryVotes.end());
@@ -512,6 +565,7 @@ bool Optimizer::optimizeCovisibilityGraph(Map* map, KeyFrame& keyframe, std::siz
     // when it is selected as a local neighbor rather than a boundary frame.
     constexpr KeyFrameId referenceKeyFrameId = 0;
     if (localFrames.contains(referenceKeyFrameId)) fixedFrames.insert(referenceKeyFrameId);
+    if (inertial) fixedFrames.insert(inertialFrames.front().id);
 
     const auto cameraCenter = [&](KeyFrameId id) {
         const auto& pose = *map->mKeyFrames.at(id).mMapToCamera;
@@ -527,11 +581,13 @@ bool Optimizer::optimizeCovisibilityGraph(Map* map, KeyFrame& keyframe, std::siz
         return false;
     };
     // Fix older local poses when the bounded boundary has too few anchors.
-    for (const auto frameId : localFrames) {
-        if (hasScaleAnchor(fixedFrames) || fixedFrames.size() >= maxNumFixed) break;
-        if (frameId != keyframe.mId) fixedFrames.insert(frameId);
+    if (!inertial) {
+        for (const auto frameId : localFrames) {
+            if (hasScaleAnchor(fixedFrames) || fixedFrames.size() >= maxNumFixed) break;
+            if (frameId != keyframeId) fixedFrames.insert(frameId);
+        }
+        if (!hasScaleAnchor(fixedFrames)) return false;
     }
-    if (!hasScaleAnchor(fixedFrames)) return false;
 
     std::set<MapPointId> optimizedPoints;
     std::set<KeyFrameId> activeFixedFrames;
@@ -552,12 +608,13 @@ bool Optimizer::optimizeCovisibilityGraph(Map* map, KeyFrame& keyframe, std::siz
             if (fixedFrames.contains(frameId)) activeFixedFrames.insert(frameId);
         }
     }
-    if (optimizedPoints.empty() || !hasScaleAnchor(activeFixedFrames)) return false;
+    if (optimizedPoints.empty() || (!inertial && !hasScaleAnchor(activeFixedFrames))) return false;
 
+    StopLocalOptimization stopAction(stopCovisibility_);
     g2o::SparseOptimizer optimizer;
     g2o::OptimizationAlgorithmProperty solverProp;
     optimizer.setAlgorithm(
-        g2o::OptimizationAlgorithmFactory::instance()->construct("lm_fix6_3",
+        g2o::OptimizationAlgorithmFactory::instance()->construct(inertial ? "lm_var" : "lm_fix6_3",
                                                                  solverProp)
     );
 
@@ -607,6 +664,10 @@ bool Optimizer::optimizeCovisibilityGraph(Map* map, KeyFrame& keyframe, std::siz
         vertex_id++;
     }
 
+    if (inertial) {
+        for (auto& frame : inertialFrames) frame.poseVertex = frameToVertexId.at(frame.id);
+        addInertialFactors(optimizer, inertialFrames, *calibration, vertex_id);
+    }
 
     std::vector<ProjectionObservation> projectionObservations;
     // Create edges between poses and points
@@ -635,18 +696,24 @@ bool Optimizer::optimizeCovisibilityGraph(Map* map, KeyFrame& keyframe, std::siz
             }
         }
     }
+    mapLock.unlock();
 
     std::cout << "Optimizing Covisibility graph with: " << optimizedPoints.size() << " points, "
               << localFrames.size() - (fixedFrames.size() - boundaryFrames.size())
               << " variable frames and " << fixedFrames.size() << " fixed frames" << std::endl;
 
     // OPTIMIZE
-    if (!optimizer.initializeOptimization()) return false;
+    if (!optimizer.initializeOptimization()) {
+        stopCovisibility_.store(false, std::memory_order_relaxed);
+        return false;
+    }
     optimizer.setVerbose(false);
-    optimizer.setForceStopFlag(&stopCovisibility_);
+    if (!inertial) stopAction.stop = stopCovisibility_.load(std::memory_order_relaxed);
+    optimizer.setForceStopFlag(&stopAction.stop);
+    optimizer.addPostIterationAction(&stopAction);
     auto success = optimizer.optimize(mSettings.localIterations);
-    stopCovisibility_ = false;
-    if (!success) return false;
+    stopCovisibility_.store(false, std::memory_order_relaxed);
+    if (success <= 0) return false;
 
     // Validate before publishing to the map
     for (const auto& [frameId, vertexId] : frameToVertexId) {
@@ -658,22 +725,37 @@ bool Optimizer::optimizeCovisibilityGraph(Map* map, KeyFrame& keyframe, std::siz
         const auto* point = static_cast<const g2o::VertexPointXYZ*>(optimizer.vertex(vertexId));
         if (!point->estimate().allFinite()) return false;
     }
+    for (auto& frame : inertialFrames) {
+        frame.state = getInertialEstimate(optimizer, frame.stateVertex);
+        if (!frame.state.velocity.allFinite() || !frame.state.bias.gyro.allFinite() ||
+            !frame.state.bias.accelerometer.allFinite()) return false;
+    }
 
+    mapLock.lock();
+    std::vector<std::pair<KeyFrameId, std::shared_ptr<tft::RigidTransform3D>>> poseUpdates;
     for (const auto frameId : localFrames) {
         if (fixedFrames.contains(frameId)) continue;
-        auto& frame = map->mKeyFrames.at(frameId);
-        g2o::VertexSE3Expmap* v_pose = static_cast<g2o::VertexSE3Expmap*>(optimizer.vertex(frameToVertexId.at(frameId)));
-        g2o::SE3Quat optimized_pose = v_pose->estimate();
-        Eigen::Matrix3d R = optimized_pose.rotation().toRotationMatrix().cast<double>();
-        Eigen::Vector3d t = optimized_pose.translation().cast<double>();
-        map->updateKeyFramePose(frameId, tft::RigidTransform3D(frame.mMapToCamera->mSource, frame.mMapToCamera->mTarget, R, t));
+        const auto& oldPose = *map->mKeyFrames.at(frameId).mMapToCamera;
+        const auto* vertex = static_cast<const g2o::VertexSE3Expmap*>(optimizer.vertex(frameToVertexId.at(frameId)));
+        const auto& estimate = vertex->estimate();
+        poseUpdates.emplace_back(frameId, std::make_shared<tft::RigidTransform3D>(oldPose.mSource, oldPose.mTarget,
+            estimate.rotation().toRotationMatrix(), estimate.translation()));
     }
 
-    for (auto& pointId : optimizedPoints) {
-        g2o::VertexPointXYZ* v_point = static_cast<g2o::VertexPointXYZ*>(optimizer.vertex(pointToVertexId.at(pointId)));
-        Eigen::Vector3d optimized_point = v_point->estimate();
-        map->updateMapPointPosition(pointId, optimized_point);
+    for (auto& [frameId, pose] : poseUpdates) map->mKeyFrames.at(frameId).mMapToCamera = std::move(pose);
+    for (const auto& [pointId, vertexId] : pointToVertexId) {
+        const auto* vertex = static_cast<const g2o::VertexPointXYZ*>(optimizer.vertex(vertexId));
+        map->mPoints.at(pointId).mPosition = vertex->estimate();
     }
+    if (inertial) {
+        for (const auto& frame : inertialFrames) map->mKeyFrames.at(frame.id).mInertial->state = frame.state;
+        if (!map->mLatestOptimizedInertialKeyFrame || inertialFrames.back().id >= *map->mLatestOptimizedInertialKeyFrame) {
+            map->mLatestOptimizedInertialKeyFrame = inertialFrames.back().id;
+        }
+        ++map->mInertialOptimizationCount;
+    }
+    ++map->mGeometryRevision;
+    mapLock.unlock();
 
     if (mSettings.localRemoveOutlierPoints) {
         std::set<MapPointId> outlierPointIds;

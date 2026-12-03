@@ -13,9 +13,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <type_traits>
 #include <unordered_set>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/features2d.hpp>
+#include <opencv2/video/tracking.hpp>
 #include <tracy/Tracy.hpp>
 
 #include "KeyFrame.h"
@@ -33,6 +38,33 @@ std::optional<Eigen::Vector2d> projectIntoFrame(const Eigen::Vector3d& pointInCa
         projected->y() < 0 || projected->y() >= frame.mImage.rows)
         return std::nullopt;
     return projected;
+}
+
+struct LandmarkProjectionScale {
+    std::optional<std::size_t> octave;
+    double radiusMultiplier = 1.0;
+};
+
+std::optional<LandmarkProjectionScale> predictLandmarkScale(const TrackingMapPoint& point, double distance,
+                                                          std::span<const double> resizeFactors) {
+    const auto& reference = point.mScaleReference;
+    if (resizeFactors.size() < 2 || !reference || reference->octave >= resizeFactors.size() ||
+        !std::isfinite(reference->distance) || reference->distance <= 0.0 ||
+        !(resizeFactors.back() > 0.0 && resizeFactors.back() < 1.0)) {
+        return LandmarkProjectionScale{};
+    }
+
+    // At its reference octave a landmark can still be resolved at the finest
+    // level from farther away. The coarsest level bounds the near distance.
+    const double farDistance = reference->distance / resizeFactors[reference->octave];
+    const double distanceRatio = distance / farDistance;
+    if (distanceRatio < 0.8 * resizeFactors.back() || distanceRatio > 1.2) return std::nullopt;
+
+    // The first resize factor no greater than the ratio gives the predicted octave.
+    const auto level = std::ranges::lower_bound(resizeFactors, distanceRatio + 1e-12, std::greater<double>{});
+    const auto octave = std::min(static_cast<std::size_t>(level - resizeFactors.begin()), resizeFactors.size() - 1);
+    // Keep the configured search window as the coarsest octave's radius.
+    return LandmarkProjectionScale{octave, resizeFactors.back() / resizeFactors[octave]};
 }
 }
 
@@ -137,9 +169,9 @@ void recordMapPointVisibility(TrackingSnapshot& snapshot, const Frame& frame,
     const auto center = cameraCenter(mapToCamera);
     for (auto& [pointId, point] : snapshot.mapPoints) {
         auto pointInCamera = mapToCamera.mRotation * point.mPosition + mapToCamera.mTranslation;
-        if (point.isViewDirectionCompatible(center) &&
-            projectIntoFrame(pointInCamera, frame))
+        if (point.isViewDirectionCompatible(center) && projectIntoFrame(pointInCamera, frame)) {
             snapshot.visibleInTracking.insert_or_assign(pointId, ++point.mVisibleInTracking);
+        }
     }
 }
 
@@ -148,7 +180,8 @@ matchMapPointsByProjection(TrackingSnapshot& snapshot,
                           const std::shared_ptr<Frame>& frame,
                           const std::shared_ptr<tft::RigidTransform3D>& estimatedPose,
                           const std::shared_ptr<tft::Transformer>& aTransformer,
-                          const double aMaxDistance, const double aWindowSize) {
+                          const double aMaxDistance, const double aWindowSize,
+                          std::span<const double> pyramidResizeFactors) {
     ZoneScoped;
     const auto mapToCamera = aTransformer->findTransform(snapshot.frame, estimatedPose->mSource);
     std::vector<MapPointMatch> matches;
@@ -162,21 +195,39 @@ matchMapPointsByProjection(TrackingSnapshot& snapshot,
         auto pointInCamera = mapToCamera->mRotation * mapPoint.mPosition + mapToCamera->mTranslation;
         const auto projected = projectIntoFrame(pointInCamera, *frame);
         if (!projected) continue;
+        const auto scale = pyramidResizeFactors.empty() ? std::optional{LandmarkProjectionScale{}}
+            : predictLandmarkScale(mapPoint, pointInCamera.norm(), pyramidResizeFactors);
+        if (!scale) continue;
+        const double radius = aWindowSize * scale->radiusMultiplier;
 
         candidates.clear();
         frame->mKeypointTree->getFeatures(
-            projected->x() - aWindowSize, projected->x() + aWindowSize,
-            projected->y() - aWindowSize, projected->y() + aWindowSize, candidates);
+            projected->x() - radius, projected->x() + radius,
+            projected->y() - radius, projected->y() + radius, candidates);
         const auto findMatch = [&](const DescriptorPtr& descriptor) {
             std::shared_ptr<KeyPoint> bestMatch;
-            double bestDistance = aMaxDistance;
+            std::shared_ptr<KeyPoint> secondMatch;
+            double bestDistance = std::numeric_limits<double>::infinity();
+            double secondDistance = std::numeric_limits<double>::infinity();
             for (const auto& candidate : candidates) {
                 if (matchedTargets.contains(candidate)) continue;
+                const std::size_t octave = candidate->getLevel();
+                if (scale->octave && (octave > *scale->octave || octave + 1 < *scale->octave)) continue;
                 const auto distance = descriptor->getDistance(candidate->getDescriptor());
                 if (distance < bestDistance) {
+                    secondDistance = bestDistance;
+                    secondMatch = bestMatch;
                     bestDistance = distance;
                     bestMatch = candidate;
+                } else if (distance < secondDistance) {
+                    secondDistance = distance;
+                    secondMatch = candidate;
                 }
+            }
+            constexpr double nearestNeighborRatio = 0.8;
+            if (bestDistance >= aMaxDistance || (scale->octave && bestMatch && secondMatch &&
+                bestMatch->getLevel() == secondMatch->getLevel() && bestDistance > nearestNeighborRatio * secondDistance)) {
+                return std::shared_ptr<KeyPoint>{};
             }
             return bestMatch;
         };
@@ -188,11 +239,170 @@ matchMapPointsByProjection(TrackingSnapshot& snapshot,
         if (!feature) continue;
 
         auto projectedFeature = std::make_shared<KeyPoint>(
-            projected->x(), projected->y(), 0, 0, 0, mapPoint.mDescriptor);
+            projected->x(), projected->y(), static_cast<std::uint8_t>(scale->octave.value_or(0)), 0, 0, mapPoint.mDescriptor);
         matches.push_back({pointId, feature, projectedFeature});
         matchedTargets.insert(feature);
     }
     return matches;
+}
+
+namespace {
+
+using LandmarkMatches = std::vector<std::pair<MapPointId, std::shared_ptr<KeyPoint>>>;
+
+std::optional<MapPoseRecovery> recoverPoseFromMatches(
+    const TrackingSnapshot& snapshot, const Frame& frame, const LandmarkMatches& matches,
+    const std::string& cameraFrame, std::size_t minimum) {
+    if (matches.size() < minimum) return std::nullopt;
+    std::vector<cv::Point3d> worldPoints;
+    std::vector<cv::Point2d> imagePoints;
+    worldPoints.reserve(matches.size());
+    imagePoints.reserve(matches.size());
+    for (const auto& [id, feature] : matches) {
+        const auto& point = snapshot.mapPoints.at(id).mPosition;
+        worldPoints.emplace_back(point.x(), point.y(), point.z());
+        imagePoints.emplace_back(feature->getImgX(), feature->getImgY());
+    }
+
+    cv::Matx33d intrinsics;
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) intrinsics(row, column) = frame.mIntrinsics(row, column);
+    }
+    cv::Vec3d rotationVector, translation;
+    std::vector<int> inliers;
+    constexpr int iterations = 200;
+    constexpr float reprojectionErrorPixels = 4.F;
+    if (!cv::solvePnPRansac(worldPoints, imagePoints, intrinsics, cv::noArray(), rotationVector, translation,
+                           false, iterations, reprojectionErrorPixels, 0.99, inliers) || inliers.size() < minimum) {
+        return std::nullopt;
+    }
+    cv::Matx33d rotation;
+    cv::Rodrigues(rotationVector, rotation);
+    const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> mapToCamera(rotation.val);
+    const Eigen::Vector3d shift(translation[0], translation[1], translation[2]);
+    if (!mapToCamera.allFinite() || !shift.allFinite()) return std::nullopt;
+    auto pose = std::make_shared<tft::RigidTransform3D>(snapshot.frame, cameraFrame, mapToCamera, shift);
+    MapPoseRecovery recovery{pose, {}};
+    recovery.inliers.reserve(inliers.size());
+    for (const auto index : inliers) {
+        const auto& [id, feature] = matches[index];
+        const auto& point = snapshot.mapPoints.at(id);
+        const auto projected = projectIntoFrame(pose->apply(point.mPosition), frame);
+        if (!projected) continue;
+        recovery.inliers.push_back({id, feature,
+            std::make_shared<KeyPoint>(projected->x(), projected->y(), 0, 0, 0, point.mDescriptor)});
+    }
+    if (recovery.inliers.size() < minimum) return std::nullopt;
+    return recovery;
+}
+
+}
+
+std::optional<MapPoseRecovery> recoverMapPose(
+    const TrackingSnapshot& snapshot, const Frame& frame, std::span<const MapPointId> candidates,
+    const std::string& cameraFrame, double maximumDistance, std::size_t minimumInliers) {
+    ZoneScoped;
+    constexpr int descriptorBytes = std::tuple_size_v<TDescriptor>;
+    const auto features = frame.mKeypointTree->getFeatures();
+    const auto minimum = std::max<std::size_t>(6, minimumInliers);
+    if (features.size() < minimum || candidates.size() < minimum) return std::nullopt;
+
+    cv::Mat query(features.size(), descriptorBytes, CV_8U);
+    std::vector<std::shared_ptr<KeyPoint>> queryFeatures;
+    for (const auto& feature : features) {
+        const auto orb = std::dynamic_pointer_cast<const OrbDescriptor>(feature->getDescriptor());
+        if (!orb) continue;
+        std::memcpy(query.ptr(static_cast<int>(queryFeatures.size())), orb->mDescriptor.data(), descriptorBytes);
+        queryFeatures.push_back(feature);
+    }
+
+    cv::Mat train(candidates.size(), descriptorBytes, CV_8U);
+    std::vector<MapPointId> landmarks;
+    for (const auto id : candidates) {
+        const auto found = snapshot.mapPoints.find(id);
+        if (found == snapshot.mapPoints.end()) continue;
+        const auto orb = std::dynamic_pointer_cast<const OrbDescriptor>(found->second.mLastInlierDescriptor);
+        if (!orb) continue;
+        std::memcpy(train.ptr(static_cast<int>(landmarks.size())), orb->mDescriptor.data(), descriptorBytes);
+        landmarks.push_back(id);
+    }
+    if (queryFeatures.size() < minimum || landmarks.size() < minimum) return std::nullopt;
+
+    std::vector<std::vector<cv::DMatch>> nearest;
+    cv::BFMatcher(cv::NORM_HAMMING).knnMatch(query.rowRange(0, queryFeatures.size()),
+        train.rowRange(0, landmarks.size()), nearest, 2);
+    std::vector<std::optional<cv::DMatch>> uniqueMatches(landmarks.size());
+    for (const auto& neighbors : nearest) {
+        if (neighbors.size() < 2) continue;
+        const auto& best = neighbors.front();
+        if (best.distance >= maximumDistance || best.distance >= 0.8 * neighbors[1].distance) continue;
+        auto& winner = uniqueMatches[best.trainIdx];
+        if (!winner || best.distance < winner->distance) winner = best;
+    }
+
+    LandmarkMatches correspondences;
+    for (const auto& match : uniqueMatches) {
+        if (match) correspondences.emplace_back(landmarks[match->trainIdx], queryFeatures[match->queryIdx]);
+    }
+    return recoverPoseFromMatches(snapshot, frame, correspondences, cameraFrame, minimum);
+}
+
+std::optional<MapPoseRecovery> recoverMapPoseByOpticalFlow(
+    const TrackingSnapshot& snapshot, const Frame& frame, const cv::Mat& previousImage,
+    std::span<const std::pair<MapPointId, Eigen::Vector2d>> observations,
+    const std::string& cameraFrame, std::size_t minimumInliers) {
+    ZoneScoped;
+    const auto minimum = std::max<std::size_t>(6, minimumInliers);
+    if (previousImage.empty() || previousImage.size() != frame.mImage.size() ||
+        previousImage.type() != frame.mImage.type() || observations.size() < minimum) return std::nullopt;
+
+    std::vector<cv::Point2f> previous;
+    std::vector<MapPointId> landmarks;
+    for (const auto& [id, pixel] : observations) {
+        if (!snapshot.mapPoints.contains(id)) continue;
+        previous.emplace_back(pixel.x(), pixel.y());
+        landmarks.push_back(id);
+    }
+    if (previous.size() < minimum) return std::nullopt;
+
+    std::vector<cv::Point2f> current, reversed;
+    std::vector<unsigned char> forwardStatus, backwardStatus;
+    std::vector<float> errors;
+    const cv::Size patch(21, 21);
+    constexpr int maxLevel = 3;
+    cv::calcOpticalFlowPyrLK(previousImage, frame.mImage, previous, current, forwardStatus, errors, patch, maxLevel);
+    cv::calcOpticalFlowPyrLK(frame.mImage, previousImage, current, reversed, backwardStatus, errors, patch, maxLevel);
+
+    constexpr double maximumRoundTripError = 1.5;
+    constexpr double featureRadius = 4.0;
+    LandmarkMatches correspondences;
+    std::unordered_set<std::shared_ptr<KeyPoint>> usedFeatures;
+    std::vector<std::shared_ptr<KeyPoint>> features;
+    for (std::size_t i = 0; i < landmarks.size(); ++i) {
+        if (!forwardStatus[i] || !backwardStatus[i] || cv::norm(previous[i] - reversed[i]) > maximumRoundTripError) {
+            continue;
+        }
+        const auto& [x, y] = current[i];
+        features.clear();
+        frame.mKeypointTree->getFeatures(x - featureRadius, x + featureRadius,
+            y - featureRadius, y + featureRadius, features);
+        double closest = featureRadius * featureRadius;
+        std::shared_ptr<KeyPoint> match;
+        for (const auto& feature : features) {
+            if (usedFeatures.contains(feature)) continue;
+            const double dx = feature->getImgX() - x;
+            const double dy = feature->getImgY() - y;
+            const double error = dx * dx + dy * dy;
+            if (error >= closest) continue;
+            closest = error;
+            match = feature;
+        }
+        if (match) {
+            usedFeatures.insert(match);
+            correspondences.emplace_back(landmarks[i], std::move(match));
+        }
+    }
+    return recoverPoseFromMatches(snapshot, frame, correspondences, cameraFrame, minimum);
 }
 
 namespace {

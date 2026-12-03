@@ -387,6 +387,61 @@ TEST(MatcherTest, ViewingAngleGatesMatchesAndAcceptedVisibility) {
     EXPECT_EQ(point.mVisibleInTracking, 1);
 }
 
+TEST(MatcherTest, ProjectionUsesPredictedOctavesAndScalesTheSearchRadius) {
+    cv::Mat image(100, 100, CV_8UC1, cv::Scalar(0));
+    Eigen::Matrix3d intrinsics;
+    intrinsics << 100, 0, 50, 0, 100, 50, 0, 0, 1;
+    auto imageData = std::make_shared<ImageData>(utils::TTimestamp{}, image, intrinsics, "current");
+    auto frame = std::make_shared<Frame>(imageData);
+    auto descriptor = std::make_shared<OrbDescriptor>(TDescriptor{});
+    TDescriptor oneBit{};
+    oneBit[0] = 1;
+    const auto octaveOneDescriptor = std::make_shared<OrbDescriptor>(oneBit);
+    frame->mKeypointTree = std::make_shared<QuadTreeNode>(0, 100, 0, 100, std::vector<KeyPoint>{
+        KeyPoint(50, 50, 2, 0, 0, descriptor), KeyPoint(52.3, 50, 1, 0, 0, octaveOneDescriptor)});
+
+    MapPoint point(Eigen::Vector3d(0, 0, 5), descriptor, 0, 0);
+    auto state = point.trackingState();
+    state.mScaleReference = LandmarkScaleReference{5.0, 1};
+    TrackingSnapshot snapshot;
+    snapshot.frame = "world";
+    snapshot.mapPoints.emplace(0, state);
+    const auto pose = tft::RigidTransform3D::identity("current", "world");
+    auto transformer = std::make_shared<tft::Transformer>();
+    transformer->registerTransform(pose);
+
+    constexpr std::array resizeFactors{1.0, 0.8, 0.64};
+    const auto scaled = matchMapPointsByProjection(snapshot, frame, pose, transformer, 20, 3, resizeFactors);
+    ASSERT_EQ(scaled.size(), 1);
+    EXPECT_EQ(scaled[0].feature->getLevel(), 1);
+    EXPECT_EQ(scaled[0].projectedFeature->getLevel(), 1);
+    EXPECT_EQ(scaled[0].feature->getDescriptor(), octaveOneDescriptor);
+    const auto unscaled = matchMapPointsByProjection(snapshot, frame, pose, transformer, 20, 3);
+    ASSERT_EQ(unscaled.size(), 1);
+    EXPECT_EQ(unscaled[0].feature->getLevel(), 2);
+
+    TDescriptor fiveBits{}, sixBits{};
+    fiveBits[0] = 31;
+    sixBits[0] = 63;
+    frame->mKeypointTree = std::make_shared<QuadTreeNode>(0, 100, 0, 100, std::vector<KeyPoint>{
+        KeyPoint(50, 50, 1, 0, 0, std::make_shared<OrbDescriptor>(fiveBits)),
+        KeyPoint(51, 50, 1, 0, 0, std::make_shared<OrbDescriptor>(sixBits))});
+    EXPECT_TRUE(matchMapPointsByProjection(snapshot, frame, pose, transformer, 20, 3, resizeFactors).empty());
+
+    frame->mKeypointTree = std::make_shared<QuadTreeNode>(0, 100, 0, 100, std::vector<KeyPoint>{
+        KeyPoint(52.3, 50, 0, 0, 0, descriptor)});
+    snapshot.mapPoints.at(0).mScaleReference = LandmarkScaleReference{5.0, 0};
+    EXPECT_TRUE(matchMapPointsByProjection(snapshot, frame, pose, transformer, 20, 3, resizeFactors).empty());
+
+    frame->mKeypointTree = std::make_shared<QuadTreeNode>(0, 100, 0, 100, std::vector<KeyPoint>{
+        KeyPoint(50, 50, 0, 0, 0, descriptor)});
+    const auto distantPose = std::make_shared<tft::RigidTransform3D>(
+        "current", "world", Eigen::Matrix3d::Identity(), Eigen::Vector3d(0, 0, -3));
+    transformer->registerTransform(distantPose);
+    ASSERT_EQ(matchMapPointsByProjection(snapshot, frame, distantPose, transformer, 20, 3).size(), 1);
+    EXPECT_TRUE(matchMapPointsByProjection(snapshot, frame, distantPose, transformer, 20, 3, resizeFactors).empty());
+}
+
 TEST(MatcherTest, WindowMaskIncludesUnmatchedSourcesAtTheirOriginalIndices) {
     std::vector<std::shared_ptr<KeyPoint>> source{
         std::make_shared<KeyPoint>(describedKeyPoint(80, 80)),

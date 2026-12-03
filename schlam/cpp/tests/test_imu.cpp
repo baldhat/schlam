@@ -2,6 +2,7 @@
 
 #include "data/DatasetInterface.hpp"
 #include "schlam/ImuInitializer.h"
+#include "schlam/ImuPreintegration.h"
 #include "tft/rigid_transform_3d.hpp"
 
 #include <cmath>
@@ -88,6 +89,37 @@ TEST(GyroPredictionTest, RemovesBiasAndAccumulatesUntilAVisualPoseIsAccepted) {
     predictor.startFromVisualPose();
     ASSERT_TRUE(predictor.rotation());
     EXPECT_TRUE(predictor.rotation()->isIdentity());
+}
+
+TEST(ImuPreintegrationTest, BiasCorrectionMatchesReintegrationAndWeightsRandomWalk) {
+    std::vector<ImuSample> samples;
+    for (int ms = 0; ms <= 400; ms += 5) {
+        const double t = ms * 0.001;
+        samples.push_back({timeAt(ms), Eigen::Vector3d(0.6 * t, 0.2, 0.1 - t),
+            Eigen::Vector3d(0.4 + t, -0.5 * t, 9.81)});
+    }
+    const ImuNoise noise{0.001, 0.004, 0.0002, 0.001};
+    const ImuBias bias{{0.003, -0.001, 0.002}, {0.01, -0.03, 0.02}};
+    const auto linearized = preintegrateImu(samples, ImuBias{}, noise);
+    ASSERT_TRUE(linearized);
+    const auto expected = integrateImuMotion(samples, bias);
+    const Eigen::Vector3d gravity(0.3, 0, -9.8);
+    const ImuBodyPose start{rotationIncrement(Eigen::Vector3d(0.1, -0.4, 0.3)), {1, 2, 3}};
+    const InertialState from{{0.4, -0.3, 1.0}, bias};
+    const double dt = expected.seconds;
+    const ImuBodyPose end{start.rotation * expected.rotation,
+        start.position + dt * from.velocity + 0.5 * gravity * dt * dt + start.rotation * expected.position};
+    const InertialState to{from.velocity + gravity * dt + start.rotation * expected.velocity, bias};
+    EXPECT_LT(linearized->residual(start, from, end, to, gravity).norm(), 1e-5);
+    EXPECT_TRUE(linearized->information.isApprox(linearized->information.transpose(), 1e-12));
+    const ImuNoise noisier{0.002, 0.008, 0.0004, 0.002};
+    const auto lowerWeight = preintegrateImu(samples, ImuBias{}, noisier);
+    ASSERT_TRUE(lowerWeight);
+    EXPECT_LT(lowerWeight->information.trace(), linearized->information.trace());
+
+    auto changed = to;
+    changed.bias.gyro.z() += 0.002;
+    EXPECT_NEAR(linearized->residual(start, from, end, changed, gravity)[11], 0.002, 1e-12);
 }
 
 TEST(ImuInitializerTest, RecoversScaleAndGravityWithBiasedImuAndCameraLeverArm) {

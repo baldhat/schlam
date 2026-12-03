@@ -58,7 +58,7 @@ bool MapPoint::isViewDirectionCompatible(const Eigen::Vector3d& cameraCenter) co
 
 TrackingMapPoint MapPoint::trackingState() const {
     return {mPosition, mDescriptor, mLastInlierDescriptor, mVisibleInTracking,
-        mViewingDirectionSum, mSettings.maximumViewingAngleDegrees};
+        mViewingDirectionSum, mSettings.maximumViewingAngleDegrees, std::nullopt};
 }
 
 bool TrackingMapPoint::isViewDirectionCompatible(const Eigen::Vector3d& cameraCenter) const {

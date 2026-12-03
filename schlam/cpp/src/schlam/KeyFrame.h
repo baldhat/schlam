@@ -10,15 +10,26 @@
 #include <vector>
 
 #include "Frame.h"
+#include "ImuPreintegration.h"
 #include "feature_detection/orb/OrbDescriptor.h"
 #include "tft/rigid_transform_3d.hpp"
 
+
+struct ImuKeyFrameLink {
+    KeyFrameId previous;
+    std::vector<ImuSample> samples;
+};
+
+struct KeyFrameInertialData {
+    InertialState state;
+    std::optional<ImuKeyFrameLink> incoming;
+};
 
 class KeyFrame {
 public:
     KeyFrame(
       const KeyFrameId id,
-      const Frame& frame);
+      const Frame& frame, std::optional<KeyFrameInertialData> inertial = std::nullopt);
 
     std::vector<std::shared_ptr<KeyPoint>> getUnmatchedFeatures() const;
     const std::vector<OrbDescriptor::Words>& packedOrbDescriptors() const { return mOrbDescriptors; }
@@ -32,6 +43,7 @@ public:
     std::vector<std::optional<MapPointId>> mObservedPointByFeature;
     std::unordered_map<KeyFrameId, std::uint32_t> mSharedPointCount;
     std::shared_ptr<tft::RigidTransform3D> mMapToCamera;
+    std::optional<KeyFrameInertialData> mInertial;
     cv::Mat mImageData;
 
 private:

@@ -24,6 +24,7 @@ public:
     ORBFeatureDetector(const schlam::config::Features& settings, std::shared_ptr<IPlotter> plotter);
 
     void extractFeatures(Frame& frame) override;
+    const std::vector<double>& pyramidResizeFactors() const { return mLevelFactors; }
 
 private:
     friend class ORBFeatureDetectorTest;

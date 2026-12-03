@@ -61,6 +61,7 @@ struct Tracking {
     double projectionWindowPixels = 50.0;
     std::size_t minimumPoseInliers = 12;
     std::size_t minimumMatchesBeforeLost = 12;
+    std::size_t consecutiveMissesBeforeLost = 60;
 };
 
 struct MapPoints {
@@ -101,8 +102,10 @@ struct Motion {
 };
 
 struct Imu {
-    bool gyroPrediction = false;
-    bool metricInitialization = false;
+    bool gyroPrediction = true;
+    bool metricInitialization = true;
+    bool bundleAdjustment = true;
+    std::size_t localKeyframes = 6;
     double maximumSampleGapMs = 25.0;
 };
 

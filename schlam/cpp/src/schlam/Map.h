@@ -20,13 +20,28 @@
 #include <opencv2/core/core.hpp>
 
 #include "KeyPoint.h"
+#include "KeyFrame.h"
 #include "MapPoint.hpp"
 #include "tft/rigid_transform_3d.hpp"
 #include "utils.hpp"
 
 struct MapPointMatch;
 class Frame;
-class KeyFrame;
+class Optimizer;
+
+struct InertialCalibration {
+    tft::RigidTransform3D cameraToImu;
+    Eigen::Vector3d gravity;  // In map coordinates.
+    ImuNoise noise;
+    std::size_t windowKeyframes;
+};
+
+struct InertialKeyFrameEstimate {
+    KeyFrameId id;
+    utils::TTimestamp timestamp;
+    std::shared_ptr<const tft::RigidTransform3D> mapToCamera;
+    InertialState state;
+};
 
 
 struct KeyFrameSnapshot {
@@ -85,9 +100,14 @@ public:
     MapPointId addMapPoint(const Eigen::Vector3d& point, const std::shared_ptr<KeyPoint>& keyPoint, const KeyFrameId creatorId);
 
     KeyFrameId addKeyFrame(const std::shared_ptr<Frame>& frame,
-        const std::vector<MapPointMatch> matches,
-        const std::vector<bool> inliers);
-    KeyFrameId addKeyFrame(const std::shared_ptr<Frame>& frame);
+        const std::vector<MapPointMatch>& matches, const std::vector<bool>& inliers,
+        std::optional<KeyFrameInertialData> inertial = std::nullopt);
+    KeyFrameId addKeyFrame(const std::shared_ptr<Frame>& frame,
+        std::optional<KeyFrameInertialData> inertial = std::nullopt);
+    void setInertialCalibration(InertialCalibration calibration);
+    std::optional<InertialKeyFrameEstimate> getInertialKeyFrame(KeyFrameId id) const;
+    std::optional<InertialKeyFrameEstimate> getLatestOptimizedInertialKeyFrame() const;
+    std::size_t inertialOptimizationCount() const;
 
     MapSnapshot getSnapshot() const;
     bool tryGetGeometrySnapshot(MapGeometrySnapshot& snapshot) const;
@@ -113,6 +133,9 @@ public:
     KeyFrameId nextKeyFrameId{0};
 
 private:
+    friend class Optimizer;
+    friend class SchlamSystem;
+
     // Called with mMutex held. A new generation clears the flags without walking the map.
     void beginTrackingFrame(const utils::TTimestamp& timestamp);
     void markTracked(MapPoint& point);
@@ -124,6 +147,9 @@ private:
     std::uint64_t mTrackingGeneration{0};
     std::size_t mTrackedPointCount{0};
     std::optional<utils::TTimestamp> mTrackingTimestamp;
+    std::optional<InertialCalibration> mInertialCalibration;
+    std::optional<KeyFrameId> mLatestOptimizedInertialKeyFrame;
+    std::size_t mInertialOptimizationCount{0};
 };
 
 
