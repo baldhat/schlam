@@ -17,10 +17,18 @@ int main(int argc, char** argv) try {
     std::cout << "Created " << result.mapPoints.size() << " map points and "
               << result.predictedPath.size() << " predicted poses at "
               << result.averageFrameRate << " FPS." << std::endl;
+    if (result.imuInitialization) {
+        std::cout << "IMU initialization: " << result.imuInitialization->scale
+                  << " meters per visual map unit." << std::endl;
+    } else if (settings.imu.metricInitialization) {
+        std::cout << "IMU metric initialization did not converge. The trajectory uses visual map units." << std::endl;
+    }
 
     int exitCode = 0;
     try {
-        const auto validation = app.validator.validate(result);
+        const auto validation = result.imuInitialization
+            ? SchlamValidator(SchlamValidator::Options{.alignment = SchlamValidator::Alignment::SE3}).validate(result)
+            : app.validator.validate(result);
         if (app.dataset->hasGT()) {
             std::cout << "Trajectory validation: " << validation.message << " ("
                       << validation.matchedPoses << "/" << validation.estimatedPoses
@@ -31,8 +39,12 @@ int main(int argc, char** argv) try {
                       << 100.0 * *validation.trackingCoverage << "%." << std::endl;
         }
         if (validation.absoluteTranslation) {
-            std::cout << "Sim(3) alignment scale: " << validation.scale
-                      << "; ATE RMSE: " << validation.absoluteTranslation->rmse << " m." << std::endl;
+            if (result.imuInitialization) {
+                std::cout << "SE(3)-aligned ATE RMSE: ";
+            } else {
+                std::cout << "Sim(3) alignment scale: " << validation.scale << "; ATE RMSE: ";
+            }
+            std::cout << validation.absoluteTranslation->rmse << " m." << std::endl;
         }
         if (validation.relativeTranslation) {
             std::cout << "RPE RMSE: " << validation.relativeTranslation->rmse << " m, "

@@ -15,6 +15,7 @@
 
 #include "schlam/KeyPoint.h"
 #include "schlam/Map.h"
+#include "schlam/SchlamSystem.h"
 #include "../schlam/feature_detection/orb/QuadTreeNode.h"
 
 #include <stdexcept>
@@ -335,6 +336,13 @@ void PangolinPlotter::resetCameraPaths(const Eigen::Vector3d& aReferencePosition
     std::lock_guard guard(mCameraVisualizationMutex);
     mGroundTruthCameraPath = {aReferencePosition};
     mPredictedCameraPath = {aReferencePosition};
+}
+
+void PangolinPlotter::replacePredictedCameraPath(std::span<const PredictedPose> poses) {
+    std::lock_guard guard(mCameraVisualizationMutex);
+    mPredictedCameraPath.clear();
+    mPredictedCameraPath.reserve(poses.size());
+    for (const auto& pose : poses) mPredictedCameraPath.push_back(pose.position);
 }
 
 void PangolinPlotter::addGroundTruthCameraPosition(const Eigen::Vector3d& aPosition) {

@@ -5,12 +5,15 @@
 #ifndef SCHLAM_PLOTTERINTERFACE_H
 #define SCHLAM_PLOTTERINTERFACE_H
 
+#include <span>
+
 #include "schlam/Map.h"
 #include "schlam/TrackingState.hpp"
 #include "../schlam/helpers/utils.h"
 #include "data/image_data.hpp"
 
 class QuadTreeNode;
+struct PredictedPose;
 
 struct PlotterStatus {
     TrackingState state{TrackingState::INITIALIZING};
@@ -36,6 +39,7 @@ public:
     virtual void recordFrameTime(std::chrono::steady_clock::duration elapsed) = 0;
     // Camera positions are expressed in world coordinates.
     virtual void resetCameraPaths(const Eigen::Vector3d& aReferencePosition) = 0;
+    virtual void replacePredictedCameraPath(std::span<const PredictedPose>) {}
     virtual void addGroundTruthCameraPosition(const Eigen::Vector3d& aPosition) = 0;
     virtual void addPredictedCameraPosition(const Eigen::Vector3d& aPosition) = 0;
     virtual void plotFeatures(const cv::Mat &aImage, const std::vector<std::shared_ptr<KeyPoint>>& aFeatures,

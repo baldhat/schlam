@@ -9,6 +9,7 @@
 
 #include <csv.h>
 
+#include <atomic>
 #include <filesystem>
 #include <thread>
 
@@ -24,6 +25,7 @@ public:
   double getImageAspectRatio() override;
 
   bool hasIMU() override;
+  std::string getImuFrame() const override { return mIMUCF; }
   bool hasGT() override;
 
   std::shared_ptr<ImageData> getNextImageData() override;
@@ -39,19 +41,22 @@ public:
 private:
   void loadImageData();
   void loadIMUData();
+  void loadGTData();
 
   void loadCamera0Config();
-  void loadIMUConfig();
+  void loadIMUConfig(tft::Transformer& transformer);
+  void loadGTConfig();
 
   std::thread mImageLoader;
   std::thread mIMULoader;
+  std::thread mGTLoader;
 
   boost::sync_bounded_queue<std::shared_ptr<ImageData>> mImageQueue;
   boost::sync_bounded_queue<std::shared_ptr<IMUData>> mIMUQueue;
   boost::sync_bounded_queue<std::shared_ptr<GTData>> mGTQueue;
 
   std::size_t mNumImagesRead{0};
-  std::size_t mNumImages{0};
+  std::atomic_size_t mNumImages{0};
 
   std::filesystem::path mDatasetPath;
   std::filesystem::path mCamera0Path;
@@ -64,6 +69,7 @@ private:
   double mAccelerometerRandomWalk{0.0};
 
   const std::string mGTCF{"gt/body"};
+  std::string mIMUCF{mGTCF};
   const std::string mGTCamera0CF{"gt/cam0"};
   std::shared_ptr<io::CSVReader<11>> mGTCSVReader;
 
@@ -73,8 +79,5 @@ private:
   Eigen::Matrix3d mCamera0Rotation;
   Eigen::Vector3d mCamera0Translation;
 
-  std::atomic_bool mAllImagesRead{false};
-  std::atomic_bool mAllIMURead{false};
-  std::atomic_bool mStop{false};
 };
 

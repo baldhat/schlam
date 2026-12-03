@@ -16,6 +16,7 @@
 
 #include <csv.h>
 
+#include <atomic>
 #include <filesystem>
 #include <thread>
 
@@ -53,11 +54,10 @@ private:
     std::thread mGTLoader;
 
     boost::sync_bounded_queue<std::shared_ptr<ImageData> > mImageQueue;
-    boost::sync_bounded_queue<std::shared_ptr<IMUData> > mIMUQueue;
     boost::sync_bounded_queue<std::shared_ptr<GTData> > mGTQueue;
 
     std::size_t mNumImagesRead{0};
-    std::size_t mNumImages{0};
+    std::atomic_size_t mNumImages{0};
 
     std::filesystem::path mDatasetPath;
     std::filesystem::path mCamera0Path;
@@ -73,10 +73,6 @@ private:
     Eigen::Matrix3d mCamera0Intrinsics;
     Eigen::Matrix3d mCamera0Rotation;
     Eigen::Vector3d mCamera0Translation;
-
-    std::atomic_bool mAllImagesRead{false};
-    std::atomic_bool mAllGTRead{false};
-    std::atomic_bool mStop{false};
 
     const std::string mSequence;
 };

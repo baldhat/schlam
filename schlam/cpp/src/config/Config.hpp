@@ -100,6 +100,12 @@ struct Motion {
     double maximumExtrapolationIntervals = 2.0;
 };
 
+struct Imu {
+    bool gyroPrediction = false;
+    bool metricInitialization = false;
+    double maximumSampleGapMs = 25.0;
+};
+
 struct Config {
     Dataset dataset;
     Plotter plotter;
@@ -111,6 +117,7 @@ struct Config {
     Mapping mapping;
     Optimizer optimizer;
     Motion motion;
+    Imu imu;
 };
 
 }  // namespace schlam::config

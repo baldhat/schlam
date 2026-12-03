@@ -11,9 +11,22 @@
 #include <vector>
 #include <fstream>
 #include <chrono>
+#include <utility>
+#include <boost/thread/concurrent_queues/queue_op_status.hpp>
 #include <Eigen/Dense>
 
 namespace helpers {
+    template <class Queue, class Value>
+    bool pushWhileOpen(Queue& queue, Value&& value) {
+        try {
+            queue.push_back(std::forward<Value>(value));
+            return true;
+        } catch (const boost::sync_queue_is_closed&) {
+            // Closing a full Boost queue wakes its producer by throwing.
+            return false;
+        }
+    }
+
     template <int R, int C>
     std::vector<Eigen::Matrix<double, R, C> > readLinesAsMatrices(std::ifstream &file, bool readKeyFirst = true) {
         std::vector<Eigen::Matrix<double, R, C>> matrices;

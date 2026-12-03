@@ -96,6 +96,8 @@ add_library(${PROJECT_NAME} SHARED
     src/schlam/Map.h
     src/schlam/MotionModel.cpp
     src/schlam/MotionModel.h
+    src/schlam/ImuIntegration.cpp
+    src/schlam/ImuInitializer.cpp
     src/schlam/KeyFrame.cpp
     src/schlam/KeyFrame.h
     src/plotting/IPlotter.hpp
@@ -187,6 +189,7 @@ add_executable(unit_tests
     tests/test_reconstruction.cpp
     tests/test_features.cpp
     tests/test_mav_dataloader.cpp
+    tests/test_imu.cpp
     tests/test_motion_model.cpp
     tests/test_optimizer.cpp
     tests/test_schlam_system.cpp

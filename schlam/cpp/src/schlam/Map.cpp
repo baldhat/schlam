@@ -116,6 +116,18 @@ MapCounts Map::getCounts() const {
     return {mPoints.size(), mTrackedPointCount, mKeyFrames.size()};
 }
 
+void Map::scaleGeometry(double scale) {
+    std::lock_guard guard(mMutex);
+    for (auto& [id, point] : mPoints) point.mPosition *= scale;
+    for (auto& [id, keyframe] : mKeyFrames) {
+        const auto& pose = *keyframe.mMapToCamera;
+        keyframe.mMapToCamera = std::make_shared<tft::RigidTransform3D>(
+            pose.mSource, pose.mTarget, pose.mRotation, scale * pose.mTranslation);
+    }
+    // Viewing directions are unit rays and are invariant under a uniform scale.
+    ++mGeometryRevision;
+}
+
 void Map::updateMapPointPosition(MapPointId pointId, const Eigen::Vector3d& position) {
     std::lock_guard guard(mMutex);
     mPoints.at(pointId).mPosition = position;

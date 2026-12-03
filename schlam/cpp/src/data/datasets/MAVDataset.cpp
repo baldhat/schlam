@@ -14,13 +14,12 @@
 
 // STL
 #include <filesystem>
-#include <thread>
-#include <chrono>
+#include <stdexcept>
 
 
 
 MAVDataset::MAVDataset(std::shared_ptr<tft::Transformer> aTransformer, const std::string& sequence)
-    : mSequence(sequence), mImageQueue(3), mIMUQueue(2000), mGTQueue(2000) {
+    : mImageQueue(3), mIMUQueue(2000), mGTQueue(2000), mSequence(sequence) {
     const char *raw_val = std::getenv("MAV_PATH");
     mDatasetPath = std::filesystem::path((raw_val != nullptr) ? raw_val : "") / mSequence / "mav0";
 
@@ -28,18 +27,23 @@ MAVDataset::MAVDataset(std::shared_ptr<tft::Transformer> aTransformer, const std
     aTransformer->registerTransform(std::make_shared<tft::RigidTransform3D>(
         mCamera0CF, mGTCF, mCamera0Rotation, mCamera0Translation));
 
-    loadIMUConfig();
+    loadIMUConfig(*aTransformer);
+    loadGTConfig();
     mImageLoader = std::thread(&MAVDataset::loadImageData, this);
-    mIMULoader = std::thread(&MAVDataset::loadIMUData, this);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (hasIMU()) mIMULoader = std::thread(&MAVDataset::loadIMUData, this);
+    if (hasGT()) mGTLoader = std::thread(&MAVDataset::loadGTData, this);
 }
 
 MAVDataset::~MAVDataset() {
-    mStop = true;
+    mImageQueue.close();
+    mIMUQueue.close();
+    mGTQueue.close();
     if (mImageLoader.joinable())
         mImageLoader.join();
     if (mIMULoader.joinable())
         mIMULoader.join();
+    if (mGTLoader.joinable())
+        mGTLoader.join();
 }
 
 double MAVDataset::getImageAspectRatio() {
@@ -47,20 +51,20 @@ double MAVDataset::getImageAspectRatio() {
 }
 
 bool MAVDataset::hasIMU() {
-    return true;
+    return static_cast<bool>(mIMUCSVReader);
 }
 
 bool MAVDataset::hasGT() {
-    return true;
+    return static_cast<bool>(mGTCSVReader);
 }
 
 bool MAVDataset::empty() {
-    return (mImageQueue.empty() && mAllImagesRead) || (mIMUQueue.empty() && mAllIMURead) ||
-               (mGTQueue.empty() && mAllIMURead);
+    return mImageQueue.closed() && mImageQueue.empty();
 }
 
 float MAVDataset::percentageRead() {
-    return static_cast<float>(100.0 * mNumImagesRead / mNumImages);
+    const auto count = mNumImages.load();
+    return count == 0 ? 0.0f : static_cast<float>(100.0 * mNumImagesRead / count);
 }
 
 void MAVDataset::loadCamera0Config() {
@@ -88,34 +92,41 @@ Eigen::Matrix3d MAVDataset::getCameraIntrinsics() {
 }
 
 
-void MAVDataset::loadIMUConfig() {
+void MAVDataset::loadIMUConfig(tft::Transformer& transformer) {
+    const auto imuDataPath = mDatasetPath / "imu0" / "data.csv";
+    if (!std::filesystem::exists(imuDataPath)) return;
     YAML::Node imuConfig = YAML::LoadFile(mDatasetPath / "imu0" / "sensor.yaml");
-    double mGyroscopeNoiseDensity =
-            imuConfig["gyroscope_noise_density"].as<double>();
-    double mGyroscopeRandomWalk = imuConfig["gyroscope_random_walk"].as<double>();
-    double mAccelerometerNoiseDensity =
-            imuConfig["accelerometer_noise_density"].as<double>();
-    double mAccelerometerRandomWalk =
-            imuConfig["accelerometer_random_walk"].as<double>();
+    mGyroscopeNoiseDensity = imuConfig["gyroscope_noise_density"].as<double>();
+    mGyroscopeRandomWalk = imuConfig["gyroscope_random_walk"].as<double>();
+    mAccelerometerNoiseDensity = imuConfig["accelerometer_noise_density"].as<double>();
+    mAccelerometerRandomWalk = imuConfig["accelerometer_random_walk"].as<double>();
 
-    auto imuDataPath = (mDatasetPath / "imu0" / "data.csv").string();
-    mIMUCSVReader = std::make_shared<io::CSVReader<7> >(imuDataPath);
+    if (const auto extrinsics = imuConfig["T_BS"]; extrinsics) {
+        const auto matrix = extrinsics["data"].as<std::vector<double>>();
+        if (matrix.size() != 16) throw std::invalid_argument("IMU T_BS must be a 4x4 matrix");
+        Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>> imuToBody(matrix.data());
+        if (!imuToBody.isIdentity()) {
+            mIMUCF = "gt/imu0";
+            transformer.registerTransform(std::make_shared<tft::RigidTransform3D>(
+                mIMUCF, mGTCF, imuToBody.topLeftCorner<3, 3>(), imuToBody.topRightCorner<3, 1>()));
+        }
+    }
+
+    mIMUCSVReader = std::make_shared<io::CSVReader<7>>(imuDataPath.string());
     mIMUCSVReader->read_header(io::ignore_extra_column, "#timestamp [ns]",
                                "w_RS_S_x [rad s^-1]", "w_RS_S_y [rad s^-1]",
                                "w_RS_S_z [rad s^-1]", "a_RS_S_x [m s^-2]",
                                "a_RS_S_y [m s^-2]", "a_RS_S_z [m s^-2]");
+}
 
-    auto gtDataPath =
-            (mDatasetPath / "state_groundtruth_estimate0" / "data.csv").string();
-    mGTCSVReader = std::make_shared<io::CSVReader<11> >(gtDataPath);
+void MAVDataset::loadGTConfig() {
+    const auto gtDataPath = mDatasetPath / "state_groundtruth_estimate0" / "data.csv";
+    if (!std::filesystem::exists(gtDataPath)) return;
+    mGTCSVReader = std::make_shared<io::CSVReader<11>>(gtDataPath.string());
     mGTCSVReader->read_header(
         io::ignore_extra_column, "#timestamp", "p_RS_R_x [m]", "p_RS_R_y [m]",
         "p_RS_R_z [m]", "q_RS_w []", "q_RS_x []", "q_RS_y []", "q_RS_z []",
-        "v_RS_R_x [m s^-1]", "v_RS_R_y [m s^-1]", "v_RS_R_z [m s^-1]"
-        // "b_w_RS_S_x [rad s^-1]", "b_w_RS_S_y [rad s^-1]", "b_w_RS_S_z [rad
-        // s^-1]", "b_a_RS_S_x [m s^-2]", "b_a_RS_S_y [m s^-2]", "b_a_RS_S_z [m
-        // s^-2]"
-    );
+        "v_RS_R_x [m s^-1]", "v_RS_R_y [m s^-1]", "v_RS_R_z [m s^-1]");
 }
 
 void MAVDataset::loadImageData() {
@@ -151,21 +162,29 @@ void MAVDataset::loadImageData() {
         }
         auto imageData = std::make_shared<ImageData>(
             timestamp, image, mCamera0Intrinsics, mCamera0CF);
-        while (!mStop && mImageQueue.try_push_back(imageData) != boost::queue_op_status::success);
+        if (!helpers::pushWhileOpen(mImageQueue, std::move(imageData))) break;
     }
-    mAllImagesRead = true;
+    mImageQueue.close();
 }
 
 void MAVDataset::loadIMUData() {
-    std::uint64_t ts, gt_ts;
+    std::uint64_t ts;
     double ax, ay, az, wx, wy, wz;
-    double gt_px, gt_py, gt_pz, gt_qw, gt_qx, gt_qy, gt_qz, gt_vx, gt_vy, gt_vz;
     while (mIMUCSVReader->read_row(ts, wx, wy, wz, ax, ay, az)) {
-        Eigen::Vector3d acceleration(ax, ay, az);
-        Eigen::Vector3d angularVelocity(wx, wy, wz);
+        auto imuData = std::make_shared<IMUData>(
+            helpers::longNanoToTimePoint(ts), Eigen::Vector3d(ax, ay, az), Eigen::Vector3d(wx, wy, wz), mIMUCF,
+            mGyroscopeNoiseDensity, mGyroscopeRandomWalk,
+            mAccelerometerNoiseDensity, mAccelerometerRandomWalk);
+        if (!helpers::pushWhileOpen(mIMUQueue, std::move(imuData))) break;
+    }
+    mIMUQueue.close();
+}
 
-        if (!mGTCSVReader->read_row(gt_ts, gt_px, gt_py, gt_pz, gt_qw, gt_qx, gt_qy,
-                                   gt_qz, gt_vx, gt_vy, gt_vz)) break;
+void MAVDataset::loadGTData() {
+    std::uint64_t gt_ts;
+    double gt_px, gt_py, gt_pz, gt_qw, gt_qx, gt_qy, gt_qz, gt_vx, gt_vy, gt_vz;
+    while (mGTCSVReader->read_row(gt_ts, gt_px, gt_py, gt_pz, gt_qw, gt_qx, gt_qy,
+                                  gt_qz, gt_vx, gt_vy, gt_vz)) {
         Eigen::Vector3d gtPos(gt_px, gt_py, gt_pz);
         Eigen::Vector3d gtVel(gt_vx, gt_vy, gt_vz);
         Eigen::Quaterniond gtQuat(gt_qw, gt_qx, gt_qy, gt_qz);
@@ -174,30 +193,28 @@ void MAVDataset::loadIMUData() {
         // a valid rotation for either tracking or trajectory evaluation.
         gtQuat.normalize();
 
-        auto imuData = std::make_shared<IMUData>(
-            helpers::longNanoToTimePoint(ts), acceleration, angularVelocity, mGTCF,
-            mGyroscopeNoiseDensity, mGyroscopeRandomWalk,
-            mAccelerometerNoiseDensity, mAccelerometerRandomWalk);
         auto gtData = std::make_shared<GTData>(helpers::longNanoToTimePoint(gt_ts), gtPos, gtQuat.toRotationMatrix(),
                                                gtVel, "world");
-
-        while (!mStop && mIMUQueue.try_push_back(imuData) != boost::queue_op_status::success);
-        while (!mStop && mGTQueue.try_push_back(gtData) != boost::queue_op_status::success);
+        if (!helpers::pushWhileOpen(mGTQueue, std::move(gtData))) break;
     }
-    mAllIMURead = true;
+    mGTQueue.close();
 }
 
 std::shared_ptr<ImageData> MAVDataset::getNextImageData() {
-    auto imageData = mImageQueue.pull_front();
-    mNumImagesRead++;
+    std::shared_ptr<ImageData> imageData;
+    if (mImageQueue.wait_pull_front(imageData) == boost::queue_op_status::success) ++mNumImagesRead;
     return imageData;
 }
 
 std::shared_ptr<IMUData> MAVDataset::getNextIMUData() {
-    return mIMUQueue.pull_front();
+    std::shared_ptr<IMUData> sample;
+    if (hasIMU()) mIMUQueue.wait_pull_front(sample);
+    return sample;
 }
 
 std::shared_ptr<GTData> MAVDataset::getNextGTData() {
-    return mGTQueue.pull_front();
+    std::shared_ptr<GTData> sample;
+    if (hasGT()) mGTQueue.wait_pull_front(sample);
+    return sample;
 }
 

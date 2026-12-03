@@ -6,6 +6,7 @@
 #include "optimization/Optimizer.h"
 #include "MotionModel.h"
 
+#include <algorithm>
 #include <thread>
 #include <spdlog/common.h>
 #include <tracy/Tracy.hpp>
@@ -40,12 +41,16 @@ SchlamSystem::SchlamSystem(
     , motionModel_(motionModel)
     , settings_(std::move(settings))
     , reconstructor_(settings_.reconstruction)
+    , imuSynchronizer_(settings_.imu.maximumSampleGapMs)
     , localMappingQueue_(settings_.mapping.queueCapacity) {
 
-    if (dataset_->hasGT() || dataset_->hasIMU()) {
-        cameraToIMU_ = transformer_->findTransform("gt/cam0", "gt/body");
+    if (dataset_->hasGT()) {
+        cameraToGroundTruthBody_ = transformer_->findTransform("gt/cam0", "gt/body");
     }
-    if (dataset_->hasIMU() && cameraToIMU_) plotter_->setCameraToImu(cameraToIMU_);
+    if (dataset_->hasIMU()) {
+        cameraToIMU_ = transformer_->findTransform("gt/cam0", dataset_->getImuFrame());
+        if (cameraToIMU_) plotter_->setCameraToImu(cameraToIMU_);
+    }
 }
 
 SchlamSystem::~SchlamSystem() {
@@ -68,6 +73,9 @@ SchlamResult SchlamSystem::run() {
         Profiler frameTimer(*plotter_, frameStart);
 
         plotter_->updateFrustum(data.imageData);
+
+        if (settings_.imu.gyroPrediction && cameraToIMU_) gyroPredictor_.addInterval(data.imuSamples);
+        if (waitingForMetricInitialization()) imuInitializer_.addInterval(data.imuSamples);
 
         std::size_t candidateMatches = 0;
         switch (state_) {
@@ -101,52 +109,54 @@ SchlamResult SchlamSystem::run() {
 }
 
 SynchronizedData SchlamSystem::getNextSynchronizedData() {
-    const auto recordGroundTruth = [this](const std::shared_ptr<GTData>& gt) {
-        if (!gt) return;
-        const auto bodyToWorld = std::make_shared<tft::RigidTransform3D>(
-            "gt/body", "world", gt->mRotation, gt->mPosition);
-        const auto cameraToWorld = bodyToWorld * cameraToIMU_;
-        groundTruthPath_.push_back({gt->mTimestamp,
-            cameraToWorld->mRotation, cameraToWorld->mTranslation});
-    };
     auto imageData = dataset_->getNextImageData();
     if (!imageData) return {};
-    auto imuData = dataset_->getNextIMUData();
-    auto gtData = dataset_->getNextGTData();
-    recordGroundTruth(gtData);
+    const auto timestamp = imageData->mTimestamp;
+    auto groundTruthPose = synchronizeGroundTruth(timestamp);
+    auto imuSamples = dataset_->hasIMU() ? imuSynchronizer_.advanceTo(*dataset_, timestamp) : std::vector<ImuSample>{};
+    plotter_->updateTimestamp(timestamp);
+    return {std::move(imageData), std::move(imuSamples), std::move(groundTruthPose)};
+}
 
-    auto imuBegin = imuData ? imuData->mTimestamp.time_since_epoch() : std::chrono::nanoseconds(0);
-    auto gtBegin = gtData ? gtData->mTimestamp.time_since_epoch() : std::chrono::nanoseconds(0);
-    auto highestTimestamp = std::max(
-        imageData->mTimestamp.time_since_epoch(),
-        std::max(imuBegin, gtBegin)
-    );
+std::shared_ptr<tft::RigidTransform3D> SchlamSystem::cameraToWorldFromGroundTruth(const GTData& data) const {
+    const auto bodyToWorld = std::make_shared<tft::RigidTransform3D>(
+        cameraToGroundTruthBody_->mTarget, "world", data.mRotation, data.mPosition);
+    return bodyToWorld * cameraToGroundTruthBody_;
+}
 
-    while (imageData && imageData->mTimestamp.time_since_epoch() < highestTimestamp && !dataset_->empty()) {
-        imageData = dataset_->getNextImageData();
+std::shared_ptr<tft::RigidTransform3D> SchlamSystem::synchronizeGroundTruth(utils::TTimestamp timestamp) {
+    if (!cameraToGroundTruthBody_) return nullptr;
+    const auto readNext = [this] {
+        nextGroundTruth_ = dataset_->getNextGTData();
+        if (!nextGroundTruth_) {
+            groundTruthEof_ = true;
+            return;
+        }
+        const auto pose = cameraToWorldFromGroundTruth(*nextGroundTruth_);
+        groundTruthPath_.push_back({nextGroundTruth_->mTimestamp, pose->mRotation, pose->mTranslation});
+    };
+    if (!nextGroundTruth_ && !groundTruthEof_) readNext();
+    while (nextGroundTruth_ && nextGroundTruth_->mTimestamp < timestamp) {
+        previousGroundTruth_ = std::move(nextGroundTruth_);
+        readNext();
     }
-    if (!imageData) return {};
 
-    while (imuData && imuData->mTimestamp.time_since_epoch() < highestTimestamp && !dataset_->empty()) {
-        imuData = dataset_->getNextIMUData();
+    auto nearest = nextGroundTruth_;
+    if (previousGroundTruth_ &&
+        (!nearest || timestamp - previousGroundTruth_->mTimestamp <= nearest->mTimestamp - timestamp)) {
+        nearest = previousGroundTruth_;
+    }
+    constexpr auto tolerance = std::chrono::milliseconds(20);
+    if (!nearest || nearest->mTimestamp - timestamp > tolerance || timestamp - nearest->mTimestamp > tolerance) {
+        return nullptr;
     }
 
-    while (gtData && gtData->mTimestamp.time_since_epoch() < highestTimestamp && !dataset_->empty()) {
-        gtData = dataset_->getNextGTData();
-        recordGroundTruth(gtData);
-    }
-
-    plotter_->updateTimestamp(imageData->mTimestamp);
-
-    std::shared_ptr<tft::RigidTransform3D> cameraToWorld = nullptr;
-    if (gtData) {
-        const auto imuToWorld = std::make_shared<tft::RigidTransform3D>(
-            "gt/body", "world", gtData->mRotation, gtData->mPosition);
-        cameraToWorld = imuToWorld * cameraToIMU_;
-        transformer_->registerTransform(imuToWorld);
-        transformer_->registerTransform(cameraToWorld);
-    }
-    return {imageData, imuData, gtData, cameraToWorld};
+    const auto bodyToWorld = std::make_shared<tft::RigidTransform3D>(
+        cameraToGroundTruthBody_->mTarget, "world", nearest->mRotation, nearest->mPosition);
+    transformer_->registerTransform(bodyToWorld);
+    const auto cameraToWorld = bodyToWorld * cameraToGroundTruthBody_;
+    transformer_->registerTransform(cameraToWorld);
+    return cameraToWorld;
 }
 
 std::size_t SchlamSystem::initialize(const SynchronizedData& data) {
@@ -155,8 +165,9 @@ std::size_t SchlamSystem::initialize(const SynchronizedData& data) {
 
     featureDetector_->extractFeatures(*frame);
 
-    if (!referenceFrame_) {
-        setFrameAsReference(frame, data.cameraToWorld);
+    const auto groundTruthSeed = settings_.imu.metricInitialization ? nullptr : data.cameraToWorld;
+    if (!referenceFrame_ || (groundTruthSeed && !referenceGTCameraPose_)) {
+        setFrameAsReference(frame, groundTruthSeed);
         return 0;
     }
 
@@ -174,7 +185,7 @@ std::size_t SchlamSystem::initialize(const SynchronizedData& data) {
     TracyPlot("Matches", static_cast<int64_t>(candidateMatches));
 
     if (candidateMatches < settings_.initialization.minimumMatches) {
-        setFrameAsReference(frame, data.cameraToWorld);
+        setFrameAsReference(frame, groundTruthSeed);
         TracyPlot("New reference", data.imageData->mTimestamp.time_since_epoch().count());
         std::cout << "Selecting new reference" << std::endl;
         return candidateMatches;
@@ -193,8 +204,8 @@ std::size_t SchlamSystem::initialize(const SynchronizedData& data) {
 {pts2D_1, pts2D_2}, R, t, filtered_pts, data.imageData->mIntrinsics
         );
 
-        if (referenceGTCameraPose_ && data.cameraToWorld &&
-            scaleToBaseline(referenceGTCameraPose_, data.cameraToWorld, t_opt, pts_opt)) return candidateMatches;
+        if (referenceGTCameraPose_ && groundTruthSeed &&
+            scaleToBaseline(referenceGTCameraPose_, groundTruthSeed, t_opt, pts_opt)) return candidateMatches;
 
         const std::string frameName = "pred/cam0";
         const auto referenceToNew = std::make_shared<tft::RigidTransform3D>(
@@ -220,59 +231,94 @@ std::size_t SchlamSystem::initialize(const SynchronizedData& data) {
             newCameraToWorld->mRotation, newCameraToWorld->mTranslation});
         plotter_->setMap(map_.get());
 
+        gyroPredictor_.startFromVisualPose();
+        if (waitingForMetricInitialization()) {
+            imuInitializer_.addPose(frame->mTimestamp, *newCameraToWorld, *cameraToIMU_);
+        }
         state_ = TrackingState::TRACKING;
-        localMappingThread_ = std::thread(&SchlamSystem::localMapping, this);
+        startLocalMapping();
     }
     return candidateMatches;
 }
 
 std::size_t SchlamSystem::track(const SynchronizedData& data) {
     ZoneScoped;
-     // TODO Try if polynomic estimator works better
-    auto estimatedPose = motionModel_.estimateLinearAt(data.imageData->mTimestamp);
-    plotter_->updateFrustum(data.imageData, estimatedPose);
+    const auto linearPose = motionModel_.estimateLinearAt(data.imageData->mTimestamp);
+    auto estimatedPose = linearPose;
+    if (settings_.imu.gyroPrediction && cameraToIMU_) {
+        if (const auto relativeBodyRotation = gyroPredictor_.rotation()) {
+            const auto& cameraToBody = cameraToIMU_->mRotation;
+            const Eigen::Matrix3d orientation = predictedPath_.back().rotation *
+                cameraToBody.transpose() * *relativeBodyRotation * cameraToBody;
+            estimatedPose = std::make_shared<tft::RigidTransform3D>(
+                linearPose->mSource, linearPose->mTarget, orientation, linearPose->mTranslation);
+        }
+    }
     if (data.cameraToWorld) {
         plotter_->addGroundTruthCameraPosition(data.cameraToWorld->mTranslation);
     }
 
-    transformer_->registerTransform(estimatedPose);
-
     auto frame = std::make_shared<Frame>(data.imageData);
     featureDetector_->extractFeatures(*frame);
 
-    // TODO Match only with features in predicted scale
     TrackingSnapshot trackingSnapshot = map_->getTrackingSnapshot();
     TracyPlot("MapPoints", static_cast<int64_t>(trackingSnapshot.mapPoints.size()));
-    const auto matches = matchMapPointsByProjection(trackingSnapshot, frame, estimatedPose, transformer_,
-        settings_.tracking.matchHammingDistance, settings_.tracking.projectionWindowPixels);
+    struct TrackingAttempt {
+        std::vector<MapPointMatch> matches;
+        std::array<std::vector<std::shared_ptr<KeyPoint>>, 2> features;
+        PoseOptimizationResult pose;
+        std::size_t inlierCount{0};
+    };
+    const auto estimate = [&](const std::shared_ptr<tft::RigidTransform3D>& seed) {
+        TrackingAttempt attempt;
+        transformer_->registerTransform(seed);
+        attempt.matches = matchMapPointsByProjection(trackingSnapshot, frame, seed, transformer_,
+            settings_.tracking.matchHammingDistance, settings_.tracking.projectionWindowPixels);
+        std::vector<Eigen::Vector3d> points;
+        points.reserve(attempt.matches.size());
+        for (auto& features : attempt.features) features.reserve(attempt.matches.size());
+        for (const auto& match : attempt.matches) {
+            points.push_back(trackingSnapshot.mapPoints.at(match.mapPointId).mPosition);
+            attempt.features[0].push_back(match.projectedFeature);
+            attempt.features[1].push_back(match.feature);
+        }
+        const auto initial = transformer_->findTransform(trackingSnapshot.frame, seed->mSource);
+        attempt.pose = optimizer_->optimizePoseWithInliers(attempt.features[1], initial->mRotation,
+            initial->mTranslation, points, data.imageData->mIntrinsics);
+        const Eigen::Vector3d cameraCenter = -attempt.pose.rotation.transpose() * attempt.pose.translation;
+        for (std::size_t j = 0; j < attempt.matches.size(); ++j) {
+            const auto& point = trackingSnapshot.mapPoints.at(attempt.matches[j].mapPointId);
+            attempt.pose.inliers[j] = attempt.pose.inliers[j] && point.isViewDirectionCompatible(cameraCenter);
+            attempt.inlierCount += attempt.pose.inliers[j];
+        }
+        return attempt;
+    };
+    auto attempt = estimate(estimatedPose);
+    if (estimatedPose != linearPose &&
+        (attempt.inlierCount < settings_.tracking.minimumPoseInliers ||
+         attempt.matches.size() < settings_.tracking.minimumMatchesBeforeLost)) {
+        auto fallback = estimate(linearPose);
+        if (fallback.inlierCount >= settings_.tracking.minimumPoseInliers ||
+            (attempt.inlierCount < settings_.tracking.minimumPoseInliers &&
+             fallback.matches.size() >= attempt.matches.size())) {
+            attempt = std::move(fallback);
+            estimatedPose = linearPose;
+        } else {
+            transformer_->registerTransform(estimatedPose);
+        }
+    }
+    plotter_->updateFrustum(data.imageData, estimatedPose);
+    plotter_->plotMatches(frame->mImage, frame->mImage, attempt.features);
+    const auto& matches = attempt.matches;
+    const auto inlierCount = attempt.inlierCount;
+    const auto& [rotation, translation, inliers] = attempt.pose;
     TracyPlot("Matches", static_cast<int64_t>(matches.size()));
-    std::array<std::vector<std::shared_ptr<KeyPoint>>, 2> matchedFeatures;
-    std::vector<Eigen::Vector3d> matchedMapPoints;
-    matchedMapPoints.reserve(matches.size());
-    matchedFeatures[0].reserve(matches.size());
-    matchedFeatures[1].reserve(matches.size());
-    for (const auto& match : matches) {
-        matchedMapPoints.push_back(trackingSnapshot.mapPoints.at(match.mapPointId).mPosition);
-        matchedFeatures[0].push_back(match.projectedFeature);
-        matchedFeatures[1].push_back(match.feature);
-    }
-    plotter_->plotMatches(frame->mImage, frame->mImage, matchedFeatures);
-
-    const auto mapToCamera = transformer_->findTransform(trackingSnapshot.frame, estimatedPose->mSource);
-    auto [rotation, translation, inliers] = optimizer_->optimizePoseWithInliers(matchedFeatures[1],
-        mapToCamera->mRotation, mapToCamera->mTranslation,
-        matchedMapPoints, data.imageData->mIntrinsics);
-    const Eigen::Vector3d acceptedCameraCenter = -rotation.transpose() * translation;
-    for (std::size_t j = 0; j < matches.size(); ++j) {
-        if (inliers[j] && !trackingSnapshot.mapPoints.at(matches[j].mapPointId).isViewDirectionCompatible(acceptedCameraCenter))
-            inliers[j] = false;
-    }
-    const auto inlierCount = std::count(inliers.begin(), inliers.end(), true);
-    TracyPlot("Inliers", inlierCount);
+    TracyPlot("Inliers", static_cast<int64_t>(inlierCount));
     if (inlierCount >= settings_.tracking.minimumPoseInliers) {
         frame->mMapToCamera = std::make_shared<tft::RigidTransform3D>(
             trackingSnapshot.frame, estimatedPose->mSource, rotation, translation);
         recordMapPointVisibility(trackingSnapshot, *frame, *frame->mMapToCamera);
+        const Eigen::Vector3d acceptedCameraCenter = -rotation.transpose() * translation;
         for (std::size_t j = 0; j < matches.size(); ++j) {
             if (inliers[j]) {
                 trackingSnapshot.newObservations.insert_or_assign(matches[j].mapPointId, Observation{matches[j].feature->getDescriptor(), acceptedCameraCenter});
@@ -291,23 +337,74 @@ std::size_t SchlamSystem::track(const SynchronizedData& data) {
             localMappingQueue_.push_back(frameId);
         }
 
-        const auto cameratoworld = mapToWorld * frame->mMapToCamera->inverse();
+        auto cameratoworld = mapToWorld * frame->mMapToCamera->inverse();
         transformer_->registerTransform(cameratoworld);
-        plotter_->updateFrustum(data.imageData, cameratoworld);
         motionModel_.addPose(cameratoworld, data.imageData->mTimestamp);
+        gyroPredictor_.startFromVisualPose();
         predictedPath_.push_back({data.imageData->mTimestamp,
             cameratoworld->mRotation, cameratoworld->mTranslation});
+        if (waitingForMetricInitialization()) {
+            if (const auto initialization = imuInitializer_.addPose(frame->mTimestamp, *cameratoworld, *cameraToIMU_)) {
+                applyImuInitialization(*initialization);
+                cameratoworld = transformer_->findTransform(cameratoworld->mSource, "world");
+            }
+        }
+        plotter_->updateFrustum(data.imageData, cameratoworld);
         plotter_->addPredictedCameraPosition(cameratoworld->mTranslation);
     } else {
         map_->setTrackedPoints(frame->mTimestamp);
     }
 
     framesSinceLastKeyframe_++;
-    if (matchedMapPoints.size() < settings_.tracking.minimumMatchesBeforeLost) {
+    if (matches.size() < settings_.tracking.minimumMatchesBeforeLost) {
         std::cout << "Lost tracking!" << std::endl;
         state_ = TrackingState::LOST;
     }
     return matches.size();
+}
+
+bool SchlamSystem::waitingForMetricInitialization() const {
+    return settings_.imu.metricInitialization && cameraToIMU_ && dataset_->hasIMU() && !imuInitialization_;
+}
+
+void SchlamSystem::startLocalMapping() {
+    stopLocalMapping_ = false;
+    localMappingThread_ = std::thread(&SchlamSystem::localMapping, this);
+}
+
+void SchlamSystem::applyImuInitialization(ImuInitialization initialization) {
+    const Eigen::Matrix3d alignGravity = Eigen::Quaterniond::FromTwoVectors(
+        initialization.gravity, -Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const auto scale = initialization.scale;
+
+    // Drain queued visual optimization before changing the map's units.
+    finishLocalMapping();
+    map_->scaleGeometry(scale);
+    referenceCameraToWorld_ = std::make_shared<tft::RigidTransform3D>(referenceFrameName_, "world",
+        alignGravity * referenceCameraToWorld_->mRotation, scale * alignGravity * referenceCameraToWorld_->mTranslation);
+    transformer_->registerTransform(referenceCameraToWorld_);
+    for (auto& pose : predictedPath_) {
+        pose.rotation = (alignGravity * pose.rotation).eval();
+        pose.position = (scale * alignGravity * pose.position).eval();
+    }
+    motionModel_.clear();
+    for (std::size_t i = predictedPath_.size() - 2; i < predictedPath_.size(); ++i) {
+        const auto& pose = predictedPath_[i];
+        auto cameraToWorld = std::make_shared<tft::RigidTransform3D>("pred/cam0", "world", pose.rotation, pose.position);
+        motionModel_.addPose(cameraToWorld, pose.timestamp);
+        if (i == predictedPath_.size() - 1) transformer_->registerTransform(cameraToWorld);
+    }
+
+    initialization.gravity = alignGravity * initialization.gravity;
+    initialization.velocity = alignGravity * initialization.velocity;
+    gyroPredictor_.setBias(initialization.gyroscopeBias);
+    imuInitialization_ = initialization;
+    imuInitializer_.clear();
+    plotter_->setMap(map_.get());
+    // track() publishes the current pose after updating the frustum.
+    const auto history = std::span<const PredictedPose>(predictedPath_).first(predictedPath_.size() - 1);
+    plotter_->replacePredictedCameraPath(history);
+    startLocalMapping();
 }
 
 void SchlamSystem::localMapping() {
@@ -438,6 +535,7 @@ SchlamResult SchlamSystem::buildResult(std::size_t processedFrames, double proce
     result.groundTruthPath = groundTruthPath_;
     result.processedFrames = processedFrames;
     result.finalTrackingState = state_;
+    result.imuInitialization = imuInitialization_;
     if (processingMilliseconds > 0.0) {
         result.averageFrameRate = 1000.0 * processedFrames / processingMilliseconds;
     }

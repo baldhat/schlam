@@ -98,6 +98,7 @@ public:
 
     // Camera positions are expressed in world coordinates.
     void resetCameraPaths(const Eigen::Vector3d& aReferencePosition) override;
+    void replacePredictedCameraPath(std::span<const PredictedPose> poses) override;
 
     void addGroundTruthCameraPosition(const Eigen::Vector3d& aPosition) override;
 

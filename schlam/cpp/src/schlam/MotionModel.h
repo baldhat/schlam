@@ -5,6 +5,7 @@
 #ifndef SCHLAM_MOTIONMODEL_H
 #define SCHLAM_MOTIONMODEL_H
 
+#include <memory>
 #include <tuple>
 #include <vector>
 
@@ -21,6 +22,7 @@ public:
 
     // Add chronological poses expressed in a common target coordinate frame.
     void addPose(const std::shared_ptr<tft::RigidTransform3D> transform, const utils::TTimestamp& timestamp);
+    void clear() { mPoses.clear(); }
     // Extrapolate the latest two poses within the configured horizon; with one pose, assume no motion.
     std::shared_ptr<tft::RigidTransform3D> estimateLinearAt(const utils::TTimestamp& timestamp) const;
 

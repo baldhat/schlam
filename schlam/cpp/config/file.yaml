@@ -7,6 +7,10 @@ plotter:
   type: PangolinPlotter
   zUp: false
 
+
+imu:
+  gyroPrediction: true
+  metricInitialization: true
 #
 #features:
 #  count: 500

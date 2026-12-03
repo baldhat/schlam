@@ -86,10 +86,17 @@ after viewer cleanup, without aborting on an uncaught validation exception.
 
 ## Interpretation in Schlam
 
-Schlam currently seeds its initial world pose and baseline scale from ground
-truth. Its results therefore describe **GT-initialized monocular tracking**.
-Sim(3) ATE measures trajectory shape; SE(3) also exposes scale error after this
-initialization. Neither score establishes independent recovery of metric scale.
+With the default settings, Schlam seeds its initial world pose and baseline
+scale from ground truth when available. Sim(3) ATE measures trajectory shape,
+and SE(3) also exposes scale error after this initialization.
+
+With `imu.metricInitialization` enabled, ground truth is reserved for plotting
+and evaluation. The application uses SE(3) once the IMU initializer has set the
+map's metric scale and uses Sim(3) if tracking ends in visual map units. The
+returned trajectory is expressed in a single coordinate frame and scale.
+Its origin and yaw come from the visual reconstruction and can differ from
+ground truth. The viewers preserve the initial predicted trail when converting
+it to meters.
 
 `predictedPath` contains accepted online estimates, not a reconstructed trajectory
 after final bundle adjustment. Map points are not evaluated because no reference

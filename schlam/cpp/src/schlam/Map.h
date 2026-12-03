@@ -93,6 +93,7 @@ public:
     bool tryGetGeometrySnapshot(MapGeometrySnapshot& snapshot) const;
     TrackingSnapshot getTrackingSnapshot() const;
     MapCounts getCounts() const;
+    void scaleGeometry(double scale);
     void updateMapPointPosition(MapPointId pointId, const Eigen::Vector3d& position);
     void updateKeyFramePose(KeyFrameId keyFrameId, const tft::RigidTransform3D& mapToCamera);
     void applyTrackingSnapshot(const TrackingSnapshot& snapshot,

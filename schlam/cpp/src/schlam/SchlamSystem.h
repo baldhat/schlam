@@ -10,6 +10,7 @@
 #include <boost/thread/concurrent_queues/sync_bounded_queue.hpp>
 #include <Eigen/Eigen>
 
+#include "ImuInitializer.h"
 #include "MapTypes.h"
 #include "Ransac.h"
 #include "TrackingState.hpp"
@@ -23,7 +24,6 @@ namespace tft {
 }
 
 struct MapPointMatch;
-class IMUData;
 class GTData;
 class ORBFeatureDetector;
 class IPlotter;
@@ -38,8 +38,7 @@ class KeyPoint;
 
 struct SynchronizedData {
     std::shared_ptr<ImageData> imageData;
-    std::shared_ptr<IMUData> imuData;
-    std::shared_ptr<GTData> gtData;
+    std::vector<ImuSample> imuSamples;
     std::shared_ptr<tft::RigidTransform3D> cameraToWorld;
 };
 
@@ -61,6 +60,7 @@ struct SchlamResult {
     std::vector<PredictedPose> groundTruthPath;
     std::size_t processedFrames{0};
     TrackingState finalTrackingState{TrackingState::INITIALIZING};
+    std::optional<ImuInitialization> imuInitialization;
 };
 
 class SchlamSystem {
@@ -85,10 +85,18 @@ private:
     MotionModel& motionModel_;
     schlam::config::Config settings_;
     Reconstructor reconstructor_;
+    ImuSynchronizer imuSynchronizer_;
+    GyroRotationPredictor gyroPredictor_;
+    ImuInitializer imuInitializer_;
+    std::optional<ImuInitialization> imuInitialization_;
 
     std::unique_ptr<Map> map_;
     std::vector<PredictedPose> predictedPath_;
     std::vector<PredictedPose> groundTruthPath_;
+    std::shared_ptr<GTData> previousGroundTruth_;
+    std::shared_ptr<GTData> nextGroundTruth_;
+    bool groundTruthEof_{false};
+    std::shared_ptr<tft::RigidTransform3D> cameraToGroundTruthBody_;
     std::shared_ptr<tft::RigidTransform3D> cameraToIMU_;
     std::uint32_t framesSinceLastKeyframe_{0};
     TrackingState state_{TrackingState::INITIALIZING};
@@ -104,6 +112,11 @@ private:
     const char *referenceFrameName_ = "cam_ref";
 
     SynchronizedData getNextSynchronizedData();
+    std::shared_ptr<tft::RigidTransform3D> synchronizeGroundTruth(utils::TTimestamp timestamp);
+    std::shared_ptr<tft::RigidTransform3D> cameraToWorldFromGroundTruth(const GTData& data) const;
+    bool waitingForMetricInitialization() const;
+    void startLocalMapping();
+    void applyImuInitialization(ImuInitialization initialization);
 
     bool scaleToBaseline(
         std::shared_ptr<tft::RigidTransform3D> referenceGTCameraPose,

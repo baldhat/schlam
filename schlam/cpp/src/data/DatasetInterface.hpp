@@ -10,6 +10,7 @@
 #include "gt_data.hpp"
 
 #include <memory>
+#include <string>
 
 #include <Eigen/Core>
 
@@ -18,12 +19,15 @@ public:
     virtual double getImageAspectRatio() = 0;
 
     virtual bool hasIMU() = 0;
+    virtual std::string getImuFrame() const { return "gt/body"; }
     virtual bool hasGT() = 0;
 
+    // Streams are chronological and return null at EOF or when unavailable.
     virtual std::shared_ptr<ImageData> getNextImageData() = 0;
     virtual std::shared_ptr<IMUData> getNextIMUData() = 0;
     virtual std::shared_ptr<GTData> getNextGTData() = 0;
 
+    // True when the image stream has ended and its queue is drained.
     virtual bool empty() = 0;
     virtual Eigen::Matrix3d getCameraIntrinsics() = 0;
 

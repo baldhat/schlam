@@ -21,13 +21,12 @@
 // STL
 #include <filesystem>
 #include <thread>
-#include <chrono>
 #include <fstream>
 #include <stdexcept>
 
 
 KittiDataset::KittiDataset(std::shared_ptr<tft::Transformer> aTransformer, const std::string& aSequence)
-    : mImageQueue(3), mIMUQueue(2000), mGTQueue(2000), mSequence(aSequence) {
+    : mImageQueue(3), mGTQueue(2000), mSequence(aSequence) {
     const char *raw_val = std::getenv("KITTI_PATH");
     mDatasetPath = (raw_val != nullptr) ? raw_val : "";
 
@@ -38,11 +37,11 @@ KittiDataset::KittiDataset(std::shared_ptr<tft::Transformer> aTransformer, const
     loadGTConfig();
     mImageLoader = std::thread(&KittiDataset::loadImageData, this);
     mGTLoader = std::thread(&KittiDataset::loadGTData, this);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
 KittiDataset::~KittiDataset() {
-    mStop = true;
+    mImageQueue.close();
+    mGTQueue.close();
     if (mImageLoader.joinable())
         mImageLoader.join();
     if (mGTLoader.joinable())
@@ -62,12 +61,12 @@ bool KittiDataset::hasGT() {
 }
 
 bool KittiDataset::empty() {
-    return (mImageQueue.empty() && mAllImagesRead) || (mIMUQueue.empty() && mAllGTRead) ||
-               (mGTQueue.empty() && mAllGTRead);
+    return mImageQueue.closed() && mImageQueue.empty();
 }
 
 float KittiDataset::percentageRead() {
-    return static_cast<float>(100.0 * mNumImagesRead / mNumImages);
+    const auto count = mNumImages.load();
+    return count == 0 ? 0.0f : static_cast<float>(100.0 * mNumImagesRead / count);
 }
 
 void KittiDataset::loadCamera0Config() {
@@ -140,10 +139,10 @@ void KittiDataset::loadImageData() {
         auto imageData = std::make_shared<ImageData>(
             timestamp, image, mCamera0Intrinsics, mCamera0CF);
 
-        while (!mStop && mImageQueue.try_push_back(imageData) != boost::queue_op_status::success);
+        if (!helpers::pushWhileOpen(mImageQueue, std::move(imageData))) break;
         index++;
     }
-    mAllImagesRead = true;
+    mImageQueue.close();
 }
 
 void KittiDataset::loadGTData() {
@@ -155,14 +154,14 @@ void KittiDataset::loadGTData() {
         auto velocity = Eigen::Vector3d(std::nanf(""), std::nanf(""), std::nanf(""));
         auto gtData = std::make_shared<GTData>(mTimePoints.at(i), position, rotation, velocity, mGTCF);
 
-        while (!mStop && mGTQueue.try_push_back(gtData) != boost::queue_op_status::success);
+        if (!helpers::pushWhileOpen(mGTQueue, std::move(gtData))) break;
     }
-    mAllGTRead = true;
+    mGTQueue.close();
 }
 
 std::shared_ptr<ImageData> KittiDataset::getNextImageData() {
-    auto imageData = mImageQueue.pull_front();
-    mNumImagesRead++;
+    std::shared_ptr<ImageData> imageData;
+    if (mImageQueue.wait_pull_front(imageData) == boost::queue_op_status::success) ++mNumImagesRead;
     return imageData;
 }
 
@@ -171,7 +170,9 @@ std::shared_ptr<IMUData> KittiDataset::getNextIMUData() {
 }
 
 std::shared_ptr<GTData> KittiDataset::getNextGTData() {
-    return mGTQueue.pull_front();
+    std::shared_ptr<GTData> sample;
+    mGTQueue.wait_pull_front(sample);
+    return sample;
 }
 
 std::chrono::system_clock::time_point

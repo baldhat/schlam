@@ -39,7 +39,7 @@ for config in config/mav_headless.yaml config/kitti_headless.yaml; do
         printf 'Result: **%s**. Process exit code: %s.\n\n' "$outcome" "$run_exit"
         printf '```text\n'
         awk '
-            /^(Finished with |Created |Trajectory validation[: ]|Tracking coverage |Sim\(3\) alignment scale: |RPE RMSE: )/ {
+            /^(Finished with |Created |IMU initialization: |Trajectory validation[: ]|Tracking coverage |Sim\(3\) alignment scale: |SE\(3\)-aligned ATE RMSE: |RPE RMSE: )/ {
                 print
                 found = 1
             }

@@ -21,6 +21,7 @@ public:
     void updateStatus(const PlotterStatus& status) override;
     void recordFrameTime(std::chrono::steady_clock::duration elapsed) override;
     void resetCameraPaths(const Eigen::Vector3d& reference) override;
+    void replacePredictedCameraPath(std::span<const PredictedPose> poses) override;
     void addGroundTruthCameraPosition(const Eigen::Vector3d& position) override;
     void addPredictedCameraPosition(const Eigen::Vector3d& position) override;
     void plotFeatures(const cv::Mat&, const std::vector<std::shared_ptr<KeyPoint>>&,

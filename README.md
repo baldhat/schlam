@@ -84,6 +84,27 @@ build/Release/app config/kitti.yaml
 
 With no argument, `app` uses `config/mav.yaml`. Edit `dataset.sequence` in the selected config to run another sequence. The `tft` executable runs the transform-tree visualization on its own.
 
+### EuRoC IMU
+
+Add these settings to a MAV config to enable gyro-assisted projection matching and
+one-time metric initialization:
+
+```yaml
+imu:
+  gyroPrediction: true
+  metricInitialization: true
+  maximumSampleGapMs: 25.0
+```
+
+Both features are off by default and can be enabled independently. Gyro prediction
+falls back to the visual motion model if samples have a gap or the predicted pose
+fails to yield enough inliers. Metric initialization uses an initial window of
+visual poses and IMU measurements to recover scale, gravity, velocity, and bias.
+In this mode, ground truth is reserved for visualization and evaluation. Until
+the initializer succeeds, tracking uses visual map units. Once it succeeds, the
+returned map and path use meters and validation uses SE(3) alignment. Local
+bundle adjustment uses visual reprojection errors.
+
 ### ROS 2 plotter
 
 Install the ROS 2 development packages for `rclcpp`, `diagnostic_msgs`, `nav_msgs`, `sensor_msgs`, and `tf2_msgs`. Source the ROS 2 environment before configuring CMake and before running the app. For example, with ROS 2 Jazzy and the existing headless Conan build, run these commands from `schlam/cpp`:

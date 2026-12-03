@@ -23,6 +23,8 @@ public:
     std::chrono::nanoseconds gtTimestampOffset{0};
     std::vector<utils::TTimestamp> groundTruthTimestamps;
     std::size_t groundTruthIndex{0};
+    std::vector<std::shared_ptr<IMUData>> imuSamples;
+    std::size_t imuIndex{0};
     Eigen::Matrix3d intrinsics = (Eigen::Matrix3d() <<
         200, 0, 128, 0, 200, 128, 0, 0, 1).finished();
 
@@ -30,7 +32,7 @@ public:
         return utils::TTimestamp(std::chrono::seconds(100) + std::chrono::milliseconds(50 * index));
     }
     double getImageAspectRatio() override { return 1.0; }
-    bool hasIMU() override { return false; }
+    bool hasIMU() override { return !imuSamples.empty(); }
     bool hasGT() override { return provideGroundTruth; }
     bool empty() override { return !streamEndsOnRead && index == images.size(); }
     Eigen::Matrix3d getCameraIntrinsics() override { return intrinsics; }
@@ -43,13 +45,18 @@ public:
         const auto current = index++;
         return std::make_shared<ImageData>(timestamp(current), images[current], intrinsics, "gt/cam0");
     }
-    std::shared_ptr<IMUData> getNextIMUData() override { return nullptr; }
+    std::shared_ptr<IMUData> getNextIMUData() override {
+        return imuIndex < imuSamples.size() ? imuSamples[imuIndex++] : nullptr;
+    }
     std::shared_ptr<GTData> getNextGTData() override {
         if (!provideGroundTruth) return nullptr;
-        const auto gtTimestamp = groundTruthTimestamps.empty() ? timestamp(index - 1) + gtTimestampOffset :
-            groundTruthTimestamps.at(groundTruthIndex++);
+        const auto count = groundTruthTimestamps.empty() ? images.size() : groundTruthTimestamps.size();
+        if (groundTruthIndex == count) return nullptr;
+        const auto current = groundTruthIndex++;
+        const auto gtTimestamp = groundTruthTimestamps.empty() ? timestamp(current) + gtTimestampOffset :
+            groundTruthTimestamps[current];
         return std::make_shared<GTData>(gtTimestamp,
-            origin + orientation * Eigen::Vector3d(0.1 * (index - 1), 0, 0),
+            origin + orientation * Eigen::Vector3d(0.1 * current, 0, 0),
             orientation, Eigen::Vector3d::Zero(), "world");
     }
 };
@@ -86,6 +93,14 @@ protected:
             cv::Mat shift = (cv::Mat_<double>(2, 3) << 1, 0, -10 * frame, 0, 1, 0);
             cv::warpAffine(texture, image, shift, texture.size());
             dataset->images.push_back(image);
+        }
+    }
+
+    void addImuSamples(int end, const Eigen::Vector3d& angularVelocity) {
+        for (int ms = 0; ms <= end; ms += 5) {
+            dataset->imuSamples.push_back(std::make_shared<IMUData>(
+                MemoryDataset::timestamp(0) + std::chrono::milliseconds(ms),
+                Eigen::Vector3d(0, 0, 9.81), angularVelocity, "gt/body", 0.001, 0.001, 0.001, 0.001));
         }
     }
 
@@ -225,5 +240,54 @@ TEST_F(SchlamSystemResultTest, GroundTruthSamplesSkippedBySynchronizationRemainI
         EXPECT_EQ(result.groundTruthPath[i].timestamp, dataset->groundTruthTimestamps[i]);
     }
     EXPECT_EQ(result.processedFrames, 2);
+}
+
+TEST_F(SchlamSystemResultTest, LateGroundTruthAndEarlyImuEofKeepAllImages) {
+    dataset->images.assign(4, cv::Mat(256, 256, CV_8UC1, cv::Scalar(0)));
+    dataset->groundTruthTimestamps = {MemoryDataset::timestamp(2)};
+    addImuSamples(20, Eigen::Vector3d::Zero());
+
+    const auto result = run();
+    EXPECT_EQ(result.processedFrames, 4);
+    ASSERT_EQ(result.groundTruthPath.size(), 1);
+    EXPECT_EQ(result.groundTruthPath.front().timestamp, MemoryDataset::timestamp(2));
+    EXPECT_EQ(dataset->imuIndex, dataset->imuSamples.size());
+}
+
+TEST_F(SchlamSystemResultTest, LateGroundTruthCanSeedTheVisualMapBeforeItInitializes) {
+    addTranslatedTextureFrames(4);
+    dataset->groundTruthTimestamps = {
+        MemoryDataset::timestamp(1), MemoryDataset::timestamp(2), MemoryDataset::timestamp(3)};
+    const auto result = run();
+    ASSERT_EQ(result.predictedPath.size(), 3);
+    EXPECT_EQ(result.predictedPath.front().timestamp, MemoryDataset::timestamp(1));
+    EXPECT_TRUE(result.predictedPath.front().position.isApprox(dataset->origin));
+    EXPECT_EQ(result.processedFrames, 4);
+}
+
+TEST_F(SchlamSystemResultTest, BadGyroSeedFallsBackToVisualTracking) {
+    addTranslatedTextureFrames(3);
+    addImuSamples(100, Eigen::Vector3d(0, 50, 0));
+    settings.imu.gyroPrediction = true;
+
+    const auto result = run();
+    ASSERT_EQ(result.predictedPath.size(), 3);
+    EXPECT_EQ(result.finalTrackingState, TrackingState::TRACKING);
+    EXPECT_NEAR(result.predictedPath.back().position.x(), dataset->origin.x() + 0.2, 0.01);
+    EXPECT_TRUE(result.predictedPath.back().rotation.isIdentity(0.01));
+}
+
+TEST_F(SchlamSystemResultTest, MetricInitializationNeverSeedsFromGroundTruth) {
+    addTranslatedTextureFrames(3);
+    addImuSamples(100, Eigen::Vector3d::Zero());
+    settings.imu.metricInitialization = true;
+
+    const auto result = run();
+    ASSERT_EQ(result.predictedPath.size(), 3);
+    ASSERT_EQ(result.groundTruthPath.size(), 3);
+    EXPECT_FALSE(result.imuInitialization);
+    EXPECT_TRUE(result.predictedPath.front().position.isZero());
+    EXPECT_TRUE(result.predictedPath.front().rotation.isIdentity());
+    EXPECT_TRUE(result.groundTruthPath.front().position.isApprox(dataset->origin));
 }
 }  // namespace

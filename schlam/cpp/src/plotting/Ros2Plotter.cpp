@@ -1,5 +1,6 @@
 #include "Ros2Plotter.hpp"
 
+#include "schlam/SchlamSystem.h"
 #include "tft/transformer.hpp"
 
 #include <boost/circular_buffer.hpp>
@@ -12,6 +13,7 @@
 #include <std_msgs/msg/float64.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -23,6 +25,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace std::chrono_literals;
@@ -72,10 +75,18 @@ void appendBounded(std::deque<T>& items, T item, std::size_t limit) {
 
 struct PathUpdate {
     bool reset = false;
+    std::vector<PredictedPose> replacement;
     boost::circular_buffer<PathSample> samples{pendingPathLimit};
+
+    void clearHistory() {
+        reset = true;
+        replacement.clear();
+        samples.clear();
+    }
 
     void swap(PathUpdate& other) {
         std::swap(reset, other.reset);
+        replacement.swap(other.replacement);
         samples.swap(other.samples);
     }
 
@@ -83,6 +94,8 @@ struct PathUpdate {
         if (std::exchange(reset, false)) {
             pending.reset = true;
             pending.samples.clear();
+            pending.replacement.swap(replacement);
+            replacement.clear();
         }
         if (pending.samples.empty()) {
             pending.samples.swap(samples);
@@ -192,6 +205,10 @@ struct PathHistory {
             poses.clear();
             dirty = true;
         }
+        for (const auto& pose : update.replacement) {
+            appendBounded(poses, toRosPose(pose.timestamp, pose.position, pose.rotation), pathHistoryLimit);
+        }
+        update.replacement.clear();
         for (const auto& sample : update.samples) {
             const Eigen::Matrix3d rotation = sample.pose ? sample.pose->mRotation : Eigen::Matrix3d::Identity();
             appendBounded(poses, toRosPose(sample.timestamp, sample.position, rotation), pathHistoryLimit);
@@ -496,12 +513,17 @@ void Ros2Plotter::updateStatus(const PlotterStatus& status) {
 
 void Ros2Plotter::resetCameraPaths(const Eigen::Vector3d& reference) {
     auto& staged = mImpl->staged;
-    staged.groundTruthPath.samples.clear();
-    staged.predictedPath.samples.clear();
-    staged.groundTruthPath.reset = true;
-    staged.predictedPath.reset = true;
+    staged.groundTruthPath.clearHistory();
+    staged.predictedPath.clearHistory();
     addGroundTruthCameraPosition(reference);
     mImpl->addPathPosition(staged.predictedPath, reference, staged.frame.groundTruthPose);
+}
+
+void Ros2Plotter::replacePredictedCameraPath(std::span<const PredictedPose> poses) {
+    auto& predicted = mImpl->staged.predictedPath;
+    predicted.clearHistory();
+    poses = poses.last(std::min(poses.size(), pathHistoryLimit));
+    predicted.replacement.assign(poses.begin(), poses.end());
 }
 
 void Ros2Plotter::addGroundTruthCameraPosition(const Eigen::Vector3d& position) {

@@ -1,0 +1,14 @@
+dataset:
+  type: MAVDataset
+  sequence: V1_02_medium
+
+plotter:
+  type: Ros2Plotter
+  zUp: true
+
+imu:
+  gyroPrediction: true
+  metricInitialization: true
+
+#features:
+#  count: 500

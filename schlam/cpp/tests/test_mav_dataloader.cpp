@@ -74,6 +74,60 @@ protected:
     }
 };
 
+TEST_F(MAVDatasetTest, ReadsImuPastGroundTruthEofWithCalibratedNoise) {
+    calibration("");
+    std::ofstream(dataset / "imu0/data.csv", std::ios::app) << "1005000000,1,2,3,4,5,6\n";
+
+    MAVDataset loader(std::make_shared<tft::Transformer>(), "ci_smoke");
+    ASSERT_TRUE(loader.getNextGTData());
+    EXPECT_FALSE(loader.getNextGTData());
+    ASSERT_TRUE(loader.getNextIMUData());
+    const auto sample = loader.getNextIMUData();
+    ASSERT_TRUE(sample);
+    EXPECT_EQ(sample->mTimestamp, helpers::longNanoToTimePoint(1005000000ULL));
+    EXPECT_TRUE(sample->mRotationalVelocity.isApprox(Eigen::Vector3d(1, 2, 3)));
+    EXPECT_TRUE(sample->mAcceleration.isApprox(Eigen::Vector3d(4, 5, 6)));
+    EXPECT_DOUBLE_EQ(sample->mAccelerometerNoiseDensity, 0.001);
+    EXPECT_DOUBLE_EQ(sample->mAccelerometerRandomWalk, 0.001);
+    EXPECT_DOUBLE_EQ(sample->mGyroscopeNoiseDensity, 0.001);
+    EXPECT_DOUBLE_EQ(sample->mGyroscopeRandomWalk, 0.001);
+    EXPECT_FALSE(loader.getNextIMUData());
+}
+
+TEST(DatasetQueueTest, ShutdownWithUnreadDataWakesTheProducer) {
+    boost::sync_bounded_queue<int> queue(1);
+    ASSERT_TRUE(helpers::pushWhileOpen(queue, 1));
+    bool pushed = true;
+    std::thread producer([&] { pushed = helpers::pushWhileOpen(queue, 2); });
+    queue.close();
+    producer.join();
+    EXPECT_FALSE(pushed);
+    int item = 0;
+    EXPECT_EQ(queue.wait_pull_front(item), boost::queue_op_status::success);
+    EXPECT_EQ(item, 1);
+    EXPECT_EQ(queue.wait_pull_front(item), boost::queue_op_status::closed);
+}
+
+TEST_F(MAVDatasetTest, ComposesCameraToImuCalibrationWithoutGroundTruth) {
+    calibration("");
+    std::filesystem::remove(dataset / "state_groundtruth_estimate0/data.csv");
+    std::ofstream(dataset / "imu0/sensor.yaml", std::ios::app) <<
+        "T_BS:\n  data: [0, -1, 0, 0.1, 1, 0, 0, 0.2, 0, 0, 1, 0.3, 0, 0, 0, 1]\n";
+
+    const auto transformer = std::make_shared<tft::Transformer>();
+    MAVDataset loader(transformer, "ci_smoke");
+    EXPECT_FALSE(loader.hasGT());
+    EXPECT_FALSE(loader.getNextGTData());
+    const auto sample = loader.getNextIMUData();
+    ASSERT_TRUE(sample);
+    EXPECT_EQ(sample->mCoordinateFrame, loader.getImuFrame());
+    const auto cameraToImu = transformer->findTransform("gt/cam0", loader.getImuFrame());
+    ASSERT_TRUE(cameraToImu);
+    EXPECT_TRUE(cameraToImu->mRotation.isApprox(
+        Eigen::AngleAxisd(-std::numbers::pi / 2.0, Eigen::Vector3d::UnitZ()).toRotationMatrix()));
+    EXPECT_TRUE(cameraToImu->mTranslation.isApprox(Eigen::Vector3d(-0.2, 0.1, -0.3)));
+}
+
 TEST_F(MAVDatasetTest, RadTanCorrectionUsesCalibratedRaysAndPreservesMetadata) {
     calibration("distortion_model: rad-tan\ndistortion_coefficients: [-0.25, 0.05, 0.01, -0.015]\n");
     image("1000000000");

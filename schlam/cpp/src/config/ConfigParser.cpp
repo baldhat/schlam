@@ -104,6 +104,10 @@ Config ConfigParser::load(const std::filesystem::path& path) {
     read(n, "fullMapMinimumInlierObservations", c.optimizer.fullMapMinimumInlierObservations); read(n, "fullMapMinimumInlierRatio", c.optimizer.fullMapMinimumInlierRatio);
     n.reset(section(root, "motion"));
     read(n, "maximumExtrapolationIntervals", c.motion.maximumExtrapolationIntervals);
+    n.reset(section(root, "imu"));
+    read(n, "gyroPrediction", c.imu.gyroPrediction);
+    read(n, "metricInitialization", c.imu.metricInitialization);
+    read(n, "maximumSampleGapMs", c.imu.maximumSampleGapMs);
     return c;
 }
 
