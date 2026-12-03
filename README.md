@@ -84,6 +84,16 @@ build/Release/app config/kitti.yaml
 
 With no argument, `app` uses `config/mav.yaml`. Edit `dataset.sequence` in the selected config to run another sequence. The `tft` executable runs the transform-tree visualization on its own.
 
+### ORB feature coverage
+
+The feature budget is applied per pyramid level. When subdividing the image
+would exceed that budget, each occupied parent region keeps its best corner
+before the remaining slots are assigned by score. Set
+`features.fastMinimumThreshold` below `features.fastThreshold` to retry empty
+30-pixel cells at the lower threshold. The KITTI configurations use
+`features.preserveSpatialCoverage: false` to retain score-based pruning. The
+coverage-first selector lost tracking late in the sequence 00 replay.
+
 ### EuRoC IMU
 
 Add these settings to a MAV config to enable gyro-assisted projection matching,
@@ -108,7 +118,9 @@ returned map and path use meters and validation uses SE(3) alignment. Local bund
 adjustment combines visual reprojection with preintegrated IMU measurements
 between consecutive keyframes. Tracking uses the refined gyro bias for rotation
 prediction and can retry matching with a pose propagated from the optimized
-velocity and biases. An IMU gap breaks the chain. Set `bundleAdjustment: false`
+velocity and biases. After local mapping finishes, the reported trajectory
+includes the optimized keyframe poses and interpolates their corrections across
+the intervening tracked poses. An IMU gap breaks the chain. Set `bundleAdjustment: false`
 for metric initialization with visual-only bundle adjustment.
 Datasets without IMU data, including KITTI Odometry, use visual tracking and
 their normal pose initialization even if the IMU options are enabled.

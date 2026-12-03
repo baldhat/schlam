@@ -49,6 +49,7 @@ struct KeyFrameSnapshot {
     Eigen::Matrix3d intrinsics;
     cv::Mat imageData;
     tft::RigidTransform3D mapToCamera;
+    utils::TTimestamp timestamp;
 };
 
 struct MapSnapshot {

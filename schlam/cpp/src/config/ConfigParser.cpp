@@ -71,6 +71,8 @@ Config ConfigParser::load(const std::filesystem::path& path) {
     n.reset(section(root, "features"));
     read(n, "count", c.features.count); read(n, "levels", c.features.levels); read(n, "scaleFactor", c.features.scaleFactor);
     read(n, "fastThreshold", c.features.fastThreshold); read(n, "fastArcLength", c.features.fastArcLength);
+    if (n && n["fastMinimumThreshold"]) c.features.fastMinimumThreshold = n["fastMinimumThreshold"].as<int>();
+    read(n, "preserveSpatialCoverage", c.features.preserveSpatialCoverage);
     read(n, "orientationRadius", c.features.orientationRadius); read(n, "border", c.features.border);
     read(n, "harrisBlockSize", c.features.harrisBlockSize); read(n, "harrisK", c.features.harrisK);
     read(n, "descriptorBlurSize", c.features.descriptorBlurSize); read(n, "descriptorBlurSigma", c.features.descriptorBlurSigma);

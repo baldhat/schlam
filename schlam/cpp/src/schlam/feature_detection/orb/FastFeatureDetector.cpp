@@ -26,7 +26,7 @@ namespace schlam {
         const int rows = aImage.rows;
         const int cols = aImage.cols;
 
-        if (rows < 7 || cols < 7)
+        if (rows <= 2 * sampleRadius || cols <= 2 * sampleRadius)
             return {};
 
         const auto step = static_cast<std::ptrdiff_t>(aImage.step);
@@ -45,7 +45,7 @@ namespace schlam {
         // Partition the image into blocks of rows.
         constexpr int blockHeight = 32;
         const int numBlocks =
-            (rows - 6 + blockHeight - 1) / blockHeight;
+            (rows - 2 * sampleRadius + blockHeight - 1) / blockHeight;
 
         // Each block writes to its own vector.
         std::vector<std::vector<KeyPoint>> blockResults(numBlocks);
@@ -58,14 +58,14 @@ namespace schlam {
 
                     auto& localFeatures = blockResults[block];
 
-                    const int rowBegin = 3 + block * blockHeight;
+                    const int rowBegin = sampleRadius + block * blockHeight;
                     const int rowEnd =
-                        std::min(rowBegin + blockHeight, rows - 3);
+                        std::min(rowBegin + blockHeight, rows - sampleRadius);
 
                     for (int i = rowBegin; i < rowEnd; ++i) {
                         const uint8_t* rowPtr = imgData + i * step;
 
-                        for (int j = 3; j < cols - 3; ++j) {
+                        for (int j = sampleRadius; j < cols - sampleRadius; ++j) {
                             const uint8_t* centerPtr = rowPtr + j;
                             const int center = *centerPtr;
 

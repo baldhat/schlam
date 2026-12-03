@@ -6,9 +6,5 @@ plotter:
   type: PangolinPlotter
   zUp: false
 
-#features:
-#  count: 500
-
-imu:
-  gyroPrediction: true
-  metricInitialization: true
+features:
+  preserveSpatialCoverage: false

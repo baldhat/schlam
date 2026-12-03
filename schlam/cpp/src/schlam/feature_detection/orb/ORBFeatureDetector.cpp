@@ -71,6 +71,8 @@ ORBFeatureDetector::ORBFeatureDetector(const schlam::config::Features& settings,
     : ORBFeatureDetector(settings.count, std::move(plotter), settings.levels, 1.0 / settings.scaleFactor) {
     mSettings = settings;
     mFastFeatureDetector = schlam::FastFeatureDetector(settings.fastThreshold, settings.fastArcLength);
+    mLowThresholdFast = schlam::FastFeatureDetector(
+        settings.fastMinimumThreshold.value_or(settings.fastThreshold), settings.fastArcLength);
     mOrientationRadius = settings.orientationRadius;
     mOrientationIndices = getPointsInRadius(mOrientationRadius);
 }
@@ -102,14 +104,55 @@ std::unique_ptr<QuadTreeNode> ORBFeatureDetector::calcFeatures(const std::vector
     std::vector<std::vector<std::shared_ptr<KeyPoint>>> featuresByLevel(mNumLevels);
     std::for_each(std::execution::par, mLevels.begin(), mLevels.end(), [&](std::uint8_t level) {
         const auto levelImageHeight{aPyramid[level].rows}, levelImageWidth{aPyramid[level].cols};
-        auto levelFeatures = mFastFeatureDetector.calculateFastFeatures(aPyramid[level]);
-        levelFeatures = removeAtImageBorder(levelFeatures, levelImageWidth, levelImageHeight, mSettings.border);
+        auto levelFeatures = detectLevelFeatures(aPyramid[level]);
         computeHarrisResponse(aPyramid[level], levelFeatures, mSettings.harrisBlockSize, mSettings.harrisK);
         featuresByLevel[level] = selectLevelFeatures(levelFeatures, levelImageWidth, levelImageHeight,
             mNumFeaturesPerLevel[level]);
         rescaleFeatures(featuresByLevel[level], 1.0 / mLevelFactors[level], level);
     });
     return mergeFeatureLevels(featuresByLevel, aPyramid[0]);
+}
+
+std::vector<KeyPoint> ORBFeatureDetector::detectLevelFeatures(const cv::Mat& image) const {
+    constexpr int radius = schlam::FastFeatureDetector::sampleRadius;
+    const auto border = std::max<unsigned>(radius, mSettings.border);
+    if (2ULL * border >= static_cast<unsigned>(std::min(image.cols, image.rows))) return {};
+    const int margin = static_cast<int>(border);
+    const cv::Rect interior(margin, margin, image.cols - 2 * margin, image.rows - 2 * margin);
+
+    auto features = mFastFeatureDetector.calculateFastFeatures(image);
+    std::erase_if(features, [&](const KeyPoint& point) {
+        return !interior.contains(cv::Point(static_cast<int>(point.getImgX()), static_cast<int>(point.getImgY())));
+    });
+    if (mSettings.fastMinimumThreshold.value_or(mSettings.fastThreshold) >= mSettings.fastThreshold) return features;
+
+    constexpr int cellSize = 30;
+    const int columns = (interior.width - 1) / cellSize + 1;
+    const int rows = (interior.height - 1) / cellSize + 1;
+    std::vector<std::uint8_t> occupied(static_cast<std::size_t>(columns) * rows);
+    const auto cellIndex = [columns](int column, int row) { return static_cast<std::size_t>(row) * columns + column; };
+    for (const auto& feature : features) {
+        const int column = (static_cast<int>(feature.getImgX()) - interior.x) / cellSize;
+        const int row = (static_cast<int>(feature.getImgY()) - interior.y) / cellSize;
+        occupied[cellIndex(column, row)] = true;
+    }
+
+    // Include the whole FAST circle for centers next to a cell edge.
+    for (int row = 0; row < rows; ++row) {
+        for (int column = 0; column < columns; ++column) {
+            if (occupied[cellIndex(column, row)]) continue;
+            const int x = column * cellSize;
+            const int y = row * cellSize;
+            const int width = std::min(cellSize, interior.width - x);
+            const int height = std::min(cellSize, interior.height - y);
+            const cv::Rect patch(interior.x + x - radius, interior.y + y - radius,
+                                 width + 2 * radius, height + 2 * radius);
+            for (const auto& feature : mLowThresholdFast.calculateFastFeatures(image(patch))) {
+                features.emplace_back(patch.x + feature.getImgX(), patch.y + feature.getImgY());
+            }
+        }
+    }
+    return features;
 }
 
 std::unique_ptr<QuadTreeNode> ORBFeatureDetector::mergeFeatureLevels(
@@ -220,6 +263,7 @@ std::vector<std::shared_ptr<KeyPoint>> ORBFeatureDetector::selectLevelFeatures(
     struct Leaf {
         QuadTreeNode::Bounds bounds;
         std::size_t begin, end;
+        bool representsParent = false;
     };
     std::vector<std::size_t> indices(aFeatures.size());
     std::iota(indices.begin(), indices.end(), std::size_t{0});
@@ -234,6 +278,7 @@ std::vector<std::shared_ptr<KeyPoint>> ORBFeatureDetector::selectLevelFeatures(
         for (const auto& leaf : leaves) {
             if (leaf.end - leaf.begin < 2 || !QuadTreeNode::canDivide(leaf.bounds)) {
                 nextLeaves.push_back(leaf);
+                nextLeaves.back().representsParent = true;
                 continue;
             }
             divided = true;
@@ -246,6 +291,7 @@ std::vector<std::shared_ptr<KeyPoint>> ORBFeatureDetector::selectLevelFeatures(
                 ++offsets[quadrant + 1];
             }
             std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+            const auto strongestQuadrant = quadrants[leaf.begin];
 
             // Preserve score order within each quadrant so its first candidate wins.
             auto write = offsets;
@@ -256,7 +302,8 @@ std::vector<std::shared_ptr<KeyPoint>> ORBFeatureDetector::selectLevelFeatures(
 
             for (std::size_t quadrant = 0; quadrant < split.quadrants.size(); ++quadrant) {
                 if (offsets[quadrant] == offsets[quadrant + 1]) continue;
-                nextLeaves.push_back({split.quadrants[quadrant], offsets[quadrant], offsets[quadrant + 1]});
+                nextLeaves.push_back({split.quadrants[quadrant], offsets[quadrant], offsets[quadrant + 1],
+                                      quadrant == strongestQuadrant});
             }
         }
         if (!divided) break;
@@ -264,7 +311,12 @@ std::vector<std::shared_ptr<KeyPoint>> ORBFeatureDetector::selectLevelFeatures(
     }
 
     if (leaves.size() > limit) {
+        // Reserve one feature per occupied parent before filling the remaining budget.
         std::nth_element(leaves.begin(), leaves.begin() + limit, leaves.end(), [&](const Leaf& a, const Leaf& b) {
+            if (mSettings.preserveSpatialCoverage) {
+                if (a.representsParent != b.representsParent) return a.representsParent;
+                return indices[a.begin] < indices[b.begin];
+            }
             return aFeatures[indices[a.begin]].getScore() > aFeatures[indices[b.begin]].getScore();
         });
         leaves.resize(limit);

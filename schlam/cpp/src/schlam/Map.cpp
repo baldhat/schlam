@@ -100,7 +100,8 @@ MapSnapshot Map::getSnapshot() const {
     }
     snapshot.keyFrames.reserve(mKeyFrames.size());
     for (const auto& [id, keyFrame] : mKeyFrames) {
-        snapshot.keyFrames.push_back({id, keyFrame.mIntrinsics, keyFrame.mImageData, *keyFrame.mMapToCamera});
+        snapshot.keyFrames.push_back({
+            id, keyFrame.mIntrinsics, keyFrame.mImageData, *keyFrame.mMapToCamera, keyFrame.mTimestamp});
     }
     return snapshot;
 }

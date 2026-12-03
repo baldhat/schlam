@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 namespace schlam::config {
@@ -31,6 +32,8 @@ struct Features {
     double harrisK = 0.04;
     int descriptorBlurSize = 7;
     double descriptorBlurSigma = 2.0;
+    std::optional<int> fastMinimumThreshold;
+    bool preserveSpatialCoverage = true;
 };
 
 struct Reconstruction {

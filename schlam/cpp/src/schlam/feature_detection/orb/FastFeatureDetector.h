@@ -16,6 +16,8 @@
 namespace schlam {
     class FastFeatureDetector {
     public:
+        static constexpr int sampleRadius = 3;
+
         // Threshold: 0..255 intensity units; contiguous arc length: 1..16 samples.
         explicit FastFeatureDetector(int aFastThreshold = 7, int aNumContinuous = 9);
 

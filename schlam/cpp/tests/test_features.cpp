@@ -39,8 +39,13 @@ class ORBFeatureDetectorTest : public ::testing::Test {
 protected:
     ORBFeatureDetector detector{1000, nullptr, 1};
 
-    auto filter(std::vector<KeyPoint> points, uint32_t count) {
+    auto filter(std::vector<KeyPoint> points, uint32_t count, bool preserveCoverage = true) {
+        detector.mSettings.preserveSpatialCoverage = preserveCoverage;
         return detector.selectLevelFeatures(points, 100, 100, count);
+    }
+
+    auto detectCorners(const schlam::config::Features& settings, const cv::Mat& image) {
+        return ORBFeatureDetector(settings, nullptr).detectLevelFeatures(image);
     }
 
     auto detect(const cv::Mat& image) {
@@ -485,6 +490,50 @@ TEST_F(ORBFeatureDetectorTest, FilteringPreservesQuadrantOrderAfterPruning) {
     EXPECT_EQ(points[0]->getScore(), 8);
     EXPECT_EQ(points[1]->getScore(), 6);
     EXPECT_EQ(points[2]->getScore(), 10);
+}
+
+TEST_F(ORBFeatureDetectorTest, BudgetPruningKeepsARepresentativeFromEveryOccupiedParent) {
+    const std::vector<KeyPoint> corners{KeyPoint(10, 10, 0, 100), KeyPoint(35, 10, 0, 90),
+        KeyPoint(10, 35, 0, 80), KeyPoint(35, 35, 0, 70), KeyPoint(75, 25, 0, 60),
+        KeyPoint(25, 75, 0, 20), KeyPoint(75, 75, 0, 10)};
+    const auto points = filter(corners, 5);
+    ASSERT_EQ(points.size(), 5);
+    std::array<int, 4> count{};
+    for (const auto& point : points) {
+        const auto quadrant = 2 * (point->getImgY() >= 50) + (point->getImgX() >= 50);
+        ++count[quadrant];
+    }
+    EXPECT_EQ(count, (std::array{2, 1, 1, 1}));
+    EXPECT_EQ(points[1]->getScore(), 90);
+
+    const auto scoreOnly = filter(corners, 5, false);
+    ASSERT_EQ(scoreOnly.size(), 5);
+    EXPECT_TRUE(std::ranges::all_of(scoreOnly, [](const auto& point) { return point->getImgY() < 50; }));
+}
+
+TEST_F(ORBFeatureDetectorTest, FastRetriesEmptyCellsIncludingTheirEdgesAtTheLowerThreshold) {
+    cv::Mat backing(105, 110, CV_8UC1, cv::Scalar(100));
+    auto image = backing(cv::Rect(5, 4, 96, 96));
+    image.at<std::uint8_t>(28, 28) = 180;
+    image.at<std::uint8_t>(40, 40) = 115;
+    image.at<std::uint8_t>(49, 49) = 115;
+    image.at<std::uint8_t>(76, 76) = 115;
+    image.at<std::uint8_t>(12, 12) = 180;
+    schlam::config::Features settings;
+    settings.fastThreshold = 20;
+    settings.fastMinimumThreshold = 7;
+
+    const auto positions = [](const auto& features) {
+        std::vector<std::pair<int, int>> result;
+        for (const auto& feature : features) result.emplace_back(feature.getImgX(), feature.getImgY());
+        std::ranges::sort(result);
+        return result;
+    };
+    EXPECT_EQ(positions(detectCorners(settings, image)), (std::vector<std::pair<int, int>>{
+        {28, 28}, {49, 49}, {76, 76}}));
+
+    settings.fastMinimumThreshold.reset();
+    EXPECT_EQ(positions(detectCorners(settings, image)), (std::vector<std::pair<int, int>>{{28, 28}}));
 }
 
 TEST_F(ORBFeatureDetectorTest, EmptyInputAndZeroBudgetReturnNoFeatures) {

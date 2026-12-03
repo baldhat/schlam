@@ -31,6 +31,45 @@ namespace {
 constexpr auto imuKeyFramePeriod = std::chrono::milliseconds(400);
 constexpr auto maximumImuLinkDuration = std::chrono::seconds(1);
 constexpr auto imuHistoryDuration = std::chrono::seconds(2);
+
+void applyKeyFrameCorrections(std::span<const KeyFrameSnapshot> keyframes, const tft::RigidTransform3D& mapToWorld,
+                              std::span<PredictedPose> path) {
+    struct Correction {
+        utils::TTimestamp timestamp;
+        Eigen::Vector3d trackedCenter;
+        Eigen::Vector3d optimizedCenter;
+        Eigen::Quaterniond rotation;
+
+        Eigen::Vector3d apply(const Eigen::Vector3d& position) const {
+            return optimizedCenter + rotation * (position - trackedCenter);
+        }
+    };
+
+    std::vector<Correction> corrections;
+    corrections.reserve(keyframes.size());
+    for (const auto& keyframe : keyframes) {
+        const auto tracked = std::ranges::lower_bound(path, keyframe.timestamp, {}, &PredictedPose::timestamp);
+        if (tracked == path.end() || tracked->timestamp != keyframe.timestamp) continue;
+        const auto& pose = keyframe.mapToCamera;
+        const Eigen::Matrix3d cameraToWorld = mapToWorld.mRotation * pose.mRotation.transpose();
+        const Eigen::Vector3d center = mapToWorld.mTranslation - cameraToWorld * pose.mTranslation;
+        corrections.push_back({tracked->timestamp, tracked->position, center,
+            Eigen::Quaterniond(cameraToWorld * tracked->rotation.transpose()).normalized()});
+    }
+    if (corrections.empty()) return;
+
+    auto upper = corrections.begin();
+    for (auto& pose : path) {
+        while (std::next(upper) != corrections.end() && upper->timestamp < pose.timestamp) ++upper;
+        const auto& lower = upper == corrections.begin() ? *upper : *std::prev(upper);
+        const double segment = std::chrono::duration<double>(upper->timestamp - lower.timestamp).count();
+        const double elapsed = std::chrono::duration<double>(pose.timestamp - lower.timestamp).count();
+        const double weight = segment > 0.0 ? std::clamp(elapsed / segment, 0.0, 1.0) : 1.0;
+        // Blend the corrections in time while retaining the tracked motion between anchors.
+        pose.position = ((1.0 - weight) * lower.apply(pose.position) + weight * upper->apply(pose.position)).eval();
+        pose.rotation = (lower.rotation.slerp(weight, upper->rotation).toRotationMatrix() * pose.rotation).eval();
+    }
+}
 }
 
 SchlamSystem::SchlamSystem(
@@ -73,6 +112,7 @@ SchlamResult SchlamSystem::run() {
     tracy::SetThreadName("Main");
     std::size_t processedFrames = 0;
     double processingMilliseconds = 0.0;
+    std::shared_ptr<ImageData> lastImage;
 
     // initialization
     while (state_ != TrackingState::LOST && !plotter_->shouldQuit() && !dataset_->empty()) {
@@ -101,6 +141,7 @@ SchlamResult SchlamSystem::run() {
 
         }
 
+        lastImage = data.imageData;
         ++processedFrames;
         plotter_->updateStatus({state_, processedFrames, candidateMatches, map_ ? map_->getCounts() : MapCounts{}});
         FrameMarkNamed("Frame");
@@ -113,9 +154,16 @@ SchlamResult SchlamSystem::run() {
     }
 
     finishLocalMapping();
-    plotter_->finish();
-
     SchlamResult result = buildResult(processedFrames, processingMilliseconds);
+    if (result.inertialOptimizations > 0) {
+        const auto& lastPose = result.predictedPath.back();
+        if (lastImage->mTimestamp == lastPose.timestamp) {
+            plotter_->updateFrustum(lastImage, std::make_shared<tft::RigidTransform3D>(
+                "pred/cam0", "world", lastPose.rotation, lastPose.position));
+        }
+        plotter_->replacePredictedCameraPath(result.predictedPath);
+    }
+    plotter_->finish();
     return result;
 }
 
@@ -753,16 +801,19 @@ void SchlamSystem::setFrameAsReference(std::shared_ptr<Frame> frame,
 
 SchlamResult SchlamSystem::buildResult(std::size_t processedFrames, double processingMilliseconds) const {
     SchlamResult result;
+    result.predictedPath = predictedPath_;
     if (map_) {
         const auto snapshot = map_->getSnapshot();
         result.inertialOptimizations = map_->inertialOptimizationCount();
         const auto mapToWorld = transformer_->findTransform(map_->mFrame, "world");
+        if (result.inertialOptimizations > 0) {
+            applyKeyFrameCorrections(snapshot.keyFrames, *mapToWorld, result.predictedPath);
+        }
         result.mapPoints.reserve(snapshot.points.size());
         for (const auto& point : snapshot.points) {
             result.mapPoints.push_back(mapToWorld->apply(point));
         }
     }
-    result.predictedPath = predictedPath_;
     result.groundTruthPath = groundTruthPath_;
     result.processedFrames = processedFrames;
     result.finalTrackingState = state_;

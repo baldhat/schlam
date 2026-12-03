@@ -54,7 +54,7 @@ struct PredictedPose {
 struct SchlamResult {
     // Positions and camera poses are expressed in world coordinates.
     std::vector<Eigen::Vector3d> mapPoints;
-    // Accepted online estimates, including the reference pose once initialized.
+    // Accepted camera poses with final visual-inertial keyframe corrections when available.
     std::vector<PredictedPose> predictedPath;
     // Processed frames / total processing seconds, excluding viewer pauses.
     double averageFrameRate{0.0};

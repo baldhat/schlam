@@ -38,6 +38,7 @@ private:
     std::shared_ptr<IPlotter> mpPlotter;
 
     schlam::FastFeatureDetector mFastFeatureDetector;
+    schlam::FastFeatureDetector mLowThresholdFast;
     std::vector<std::uint32_t> mNumFeaturesPerLevel;
     std::vector<std::uint8_t> mLevels;
 
@@ -53,6 +54,7 @@ private:
          1,  2,  1);
 
     std::unique_ptr<QuadTreeNode> calcFeatures(const std::vector<cv::Mat> &aPyramid);
+    std::vector<KeyPoint> detectLevelFeatures(const cv::Mat& image) const;
 
     std::unique_ptr<QuadTreeNode> mergeFeatureLevels(
         const std::vector<std::vector<std::shared_ptr<KeyPoint>>>& featuresByLevel,
