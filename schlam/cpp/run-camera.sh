@@ -44,7 +44,7 @@ input_format=${4:-mjpeg}
 [[ -r "$config" ]] || fail "Cannot read camera configuration $config."
 ffmpeg_bin=$(command -v ffmpeg) || fail "Install FFmpeg and make it available on PATH."
 
-if [[ -z ${ROS_DISTRO:-} ]]; then
+if [[ -z ${ROS_DISTRO:-} && -z ${AMENT_PREFIX_PATH:-} ]]; then
     pixi_manifest=${SCHLAM_PIXI_MANIFEST:-$HOME/dev/ros-jazzy/pixi.toml}
     if [[ -n ${SCHLAM_PIXI_MANIFEST:-} || -f "$pixi_manifest" ]]; then
         [[ -r "$pixi_manifest" ]] || fail "Cannot read Pixi manifest $pixi_manifest."
