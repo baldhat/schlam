@@ -37,7 +37,7 @@ ImuSynchronizer::ImuSynchronizer(double maximumGapMs) : maximumGapSeconds_(maxim
 std::vector<ImuSample> ImuSynchronizer::advanceTo(DatasetInterface& dataset, utils::TTimestamp timestamp) {
     const auto readNext = [&] {
         after_ = dataset.getNextIMUData();
-        eof_ = !after_;
+        eof_ = !after_ && !dataset.isImuLive();
         if (after_ && !noise_) {
             const ImuNoise calibration{after_->mGyroscopeNoiseDensity, after_->mAccelerometerNoiseDensity,
                                        after_->mGyroscopeRandomWalk, after_->mAccelerometerRandomWalk};

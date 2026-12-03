@@ -152,13 +152,16 @@ add_executable(app src/main.cpp src/AppFactory.cpp)
 if(SCHLAM_WITH_ROS2)
     find_package(rclcpp REQUIRED)
     find_package(diagnostic_msgs REQUIRED)
+    find_package(geometry_msgs REQUIRED)
     find_package(nav_msgs REQUIRED)
     find_package(sensor_msgs REQUIRED)
     find_package(tf2_msgs REQUIRED)
     target_sources(${PROJECT_NAME} PRIVATE src/plotting/Ros2Plotter.cpp src/plotting/Ros2Plotter.hpp)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE SCHLAM_WITH_ROS2=1)
     target_link_libraries(${PROJECT_NAME} PRIVATE
         rclcpp::rclcpp
         diagnostic_msgs::diagnostic_msgs__rosidl_typesupport_cpp
+        geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
         nav_msgs::nav_msgs__rosidl_typesupport_cpp
         sensor_msgs::sensor_msgs__rosidl_typesupport_cpp
         tf2_msgs::tf2_msgs__rosidl_typesupport_cpp

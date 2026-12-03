@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -8,11 +9,23 @@
 
 namespace schlam::config {
 
+struct LiveImu {
+    std::string topic = "/flight_controller/imu/data_raw";
+    std::array<double, 3> cameraToImuTranslation;
+    std::array<double, 4> cameraToImuQuaternion;
+    double gyroscopeNoiseDensity;
+    double gyroscopeRandomWalk;
+    double accelerometerNoiseDensity;
+    double accelerometerRandomWalk;
+    double cameraTimeOffsetMs = 0.0;
+};
+
 struct Dataset {
     std::string type = "MAVDataset";
     std::string sequence = "V1_02_medium";
     std::filesystem::path calibrationFile;
     std::string source;
+    std::optional<LiveImu> liveImu;
 };
 
 struct Plotter {

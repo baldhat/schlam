@@ -26,13 +26,16 @@ extern "C" {
 
 namespace {
 std::shared_ptr<DatasetInterface> makeDataset(const schlam::config::Dataset& settings,
-                                              const std::shared_ptr<tft::Transformer>& transformer) {
+                                              const std::shared_ptr<tft::Transformer>& transformer,
+                                              int argc, char** argv) {
     if (settings.type == "MAVDataset") {
         return std::make_shared<MAVDataset>(transformer, settings.sequence);
     }
     if (settings.type == "FFMPEGDataset") {
         av_log_set_level(AV_LOG_QUIET);
-        return std::make_shared<FFMPEGDataset>(settings.calibrationFile, settings.source);
+        auto dataset = std::make_shared<FFMPEGDataset>(settings.calibrationFile, settings.source);
+        if (settings.liveImu) dataset->enableLiveImu(*settings.liveImu, *transformer, argc, argv);
+        return dataset;
     }
     return std::make_shared<KittiDataset>(transformer, settings.sequence);
 }
@@ -81,7 +84,7 @@ SchlamApp makeSchlamApp(const schlam::config::Config& settings, int argc, char**
     auto transformer = std::make_shared<tft::Transformer>();
 
     SchlamApp app;
-    app.dataset = makeDataset(settings.dataset, transformer);
+    app.dataset = makeDataset(settings.dataset, transformer, argc, argv);
     auto plotter = makePlotter(settings.plotter, transformer, *app.dataset, app.renderLoop, argc, argv);
     auto featureDetector = std::make_shared<ORBFeatureDetector>(settings.features, plotter);
     auto optimizer = std::make_shared<Optimizer>(settings.optimizer);

@@ -17,6 +17,8 @@ class ImuDataset : public DatasetInterface {
 public:
     std::vector<std::shared_ptr<IMUData>> samples;
     std::size_t next{0};
+    bool live = false;
+    bool isImuLive() const override { return live; }
     bool hasIMU() override { return true; }
     bool hasGT() override { return false; }
     bool empty() override { return true; }
@@ -67,6 +69,28 @@ TEST(ImuSynchronizerTest, DropsGapsAndResumesAtLaterImages) {
     ASSERT_EQ(resumed.size(), 3);
     EXPECT_EQ(resumed.front().timestamp, timeAt(42));
     EXPECT_EQ(resumed.back().timestamp, timeAt(47));
+}
+
+TEST(ImuSynchronizerTest, ResumesAfterALiveStreamTemporarilyRunsDry) {
+    ImuDataset dataset;
+    dataset.live = true;
+    ImuSynchronizer synchronizer(15.0);
+    EXPECT_TRUE(synchronizer.advanceTo(dataset, timeAt(0)).empty());
+
+    for (const int time : {5, 15, 25}) dataset.addSample(time);
+    EXPECT_TRUE(synchronizer.advanceTo(dataset, timeAt(10)).empty());
+    const auto first = synchronizer.advanceTo(dataset, timeAt(20));
+    ASSERT_EQ(first.size(), 3);
+    EXPECT_EQ(first.front().timestamp, timeAt(10));
+    EXPECT_EQ(first.back().timestamp, timeAt(20));
+
+    EXPECT_TRUE(synchronizer.advanceTo(dataset, timeAt(35)).empty());
+    for (const int time : {40, 50, 60}) dataset.addSample(time);
+    EXPECT_TRUE(synchronizer.advanceTo(dataset, timeAt(45)).empty());
+    const auto resumed = synchronizer.advanceTo(dataset, timeAt(55));
+    ASSERT_EQ(resumed.size(), 3);
+    EXPECT_EQ(resumed.front().timestamp, timeAt(45));
+    EXPECT_EQ(resumed.back().timestamp, timeAt(55));
 }
 
 TEST(GyroPredictionTest, RemovesBiasAndAccumulatesUntilAVisualPoseIsAccepted) {

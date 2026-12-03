@@ -229,6 +229,8 @@ struct Ros2Plotter::Impl {
         points = node->create_publisher<PointCloud>("/points", snapshotQos);
         keyframes = node->create_publisher<Path>("/keyframes", snapshotQos);
         cameraPath = node->create_publisher<Path>("/camera_path", snapshotQos);
+        metricPose = node->create_publisher<geometry_msgs::msg::PoseStamped>("/schlam/metric_pose",
+            rclcpp::QoS(1).best_effort().lifespan(rclcpp::Duration(std::chrono::milliseconds(250))));
         groundTruthPath = node->create_publisher<Path>("/gt_path", snapshotQos);
         cameraInfo = node->create_publisher<sensor_msgs::msg::CameraInfo>("/camera/camera_info", snapshotQos);
         transforms = node->create_publisher<tf2_msgs::msg::TFMessage>("/tf", rclcpp::QoS(100));
@@ -295,7 +297,8 @@ struct Ros2Plotter::Impl {
             field.key = key;
             field.value = std::move(value);
         };
-        status.values.reserve(6);
+        status.values.reserve(7);
+        addValue("metric_tracking", frame.status.metricTracking ? "true" : "false");
         addValue("tracked_points", std::to_string(frame.status.map.trackedPoints));
         addValue("map_points", std::to_string(frame.status.map.points));
         addValue("keyframes", std::to_string(frame.status.map.keyFrames));
@@ -312,6 +315,12 @@ struct Ros2Plotter::Impl {
         elapsed.data = frame.milliseconds;
         publish(*frameTime, elapsed);
         publishStatus(frame, stamp);
+        if (frame.status.metricTracking && cameraToImu && frame.predictedPose) {
+            const auto& camera = *frame.predictedPose;
+            const Eigen::Matrix3d rotation = camera.mRotation * cameraToImu->mRotation.transpose();
+            const Eigen::Vector3d translation = camera.mTranslation - rotation * cameraToImu->mTranslation;
+            publish(*metricPose, toRosPose(frame.timestamp, translation, rotation));
+        }
 
         tf2_msgs::msg::TFMessage tf;
         if (frame.groundTruthPose) {
@@ -441,6 +450,7 @@ struct Ros2Plotter::Impl {
     rclcpp::Clock warningClock{RCL_STEADY_TIME};
     rclcpp::Publisher<PointCloud>::SharedPtr points;
     rclcpp::Publisher<Path>::SharedPtr keyframes, cameraPath, groundTruthPath;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr metricPose;
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr cameraInfo;
     rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr transforms, staticTransforms;
     rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics;

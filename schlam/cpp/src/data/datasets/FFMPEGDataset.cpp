@@ -1,5 +1,18 @@
 #include "FFMPEGDataset.hpp"
+#include "config/Config.hpp"
+#include "tft/transformer.hpp"
 
+#if SCHLAM_WITH_ROS2
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#endif
+
+#include <Eigen/Geometry>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <spdlog/spdlog.h>
@@ -29,6 +42,7 @@ extern "C" {
 namespace {
 using SteadyClock = std::chrono::steady_clock;
 constexpr auto frameTimeout = std::chrono::seconds(5);
+constexpr auto imuFrame = "flight_controller_imu";
 
 std::string ffmpegError(int status) {
     char message[AV_ERROR_MAX_STRING_SIZE]{};
@@ -249,7 +263,117 @@ FFMPEGDataset::FFMPEGDataset(const std::filesystem::path& calibrationFile, const
     stream_ = std::make_unique<Stream>(source);
 }
 
+struct FFMPEGDataset::LiveImu {
+#if SCHLAM_WITH_ROS2
+    LiveImu(const schlam::config::LiveImu& settings, int argc, char** argv)
+        : calibration(settings), context(std::make_shared<rclcpp::Context>()) {
+        context->init(argc, argv);
+        node = std::make_shared<rclcpp::Node>("schlam_live_imu", rclcpp::NodeOptions().context(context));
+        subscription = node->create_subscription<sensor_msgs::msg::Imu>(
+            settings.topic, rclcpp::SensorDataQoS().keep_last(64),
+            [this](const sensor_msgs::msg::Imu& message) { receive(message); });
+        worker = std::jthread([this](std::stop_token stop) {
+            try {
+                rclcpp::ExecutorOptions options;
+                options.context = context;
+                rclcpp::executors::SingleThreadedExecutor executor(options);
+                executor.add_node(node);
+                while (!stop.stop_requested() && context->is_valid()) {
+                    executor.spin_once(std::chrono::milliseconds(20));
+                }
+            } catch (const std::exception& error) {
+                if (context->is_valid()) spdlog::error("Live IMU receiver stopped: {}", error.what());
+            }
+            {
+                std::lock_guard lock(mutex);
+                stopped = true;
+            }
+            ready.notify_all();
+        });
+    }
+
+    std::shared_ptr<IMUData> next() {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::milliseconds(30), [this] { return stopped || !samples.empty(); });
+        if (samples.empty()) return nullptr;
+        auto sample = std::move(samples.front());
+        samples.pop_front();
+        return sample;
+    }
+
+private:
+    void receive(const sensor_msgs::msg::Imu& message) {
+        if (message.header.frame_id != imuFrame) return;
+        const auto& stamp = message.header.stamp;
+        if (stamp.sec <= 0 || stamp.nanosec >= 1'000'000'000) return;
+        const utils::TTimestamp timestamp(std::chrono::seconds(stamp.sec) + std::chrono::nanoseconds(stamp.nanosec));
+        const auto& acc = message.linear_acceleration;
+        const auto& gyro = message.angular_velocity;
+        const Eigen::Vector3d acceleration(acc.x, acc.y, acc.z);
+        const Eigen::Vector3d angularVelocity(gyro.x, gyro.y, gyro.z);
+        if (!acceleration.allFinite() || !angularVelocity.allFinite()) return;
+
+        {
+            std::lock_guard lock(mutex);
+            if (timestamp <= lastTimestamp) return;
+            lastTimestamp = timestamp;
+            constexpr std::size_t queueCapacity = 256;
+            if (samples.size() == queueCapacity) samples.pop_front();
+            samples.push_back(std::make_shared<IMUData>(
+                timestamp, acceleration, angularVelocity, imuFrame,
+                calibration.gyroscopeNoiseDensity, calibration.gyroscopeRandomWalk,
+                calibration.accelerometerNoiseDensity, calibration.accelerometerRandomWalk));
+        }
+        ready.notify_one();
+    }
+
+    schlam::config::LiveImu calibration;
+    rclcpp::Context::SharedPtr context;
+    rclcpp::Node::SharedPtr node;
+    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr subscription;
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool stopped = false;
+    utils::TTimestamp lastTimestamp{};
+    std::deque<std::shared_ptr<IMUData>> samples;
+    std::jthread worker;
+#else
+    std::shared_ptr<IMUData> next() { return nullptr; }
+#endif
+};
+
 FFMPEGDataset::~FFMPEGDataset() = default;
+
+std::string FFMPEGDataset::getCameraFrame() const {
+    return stream_ && stream_->sdp ? "rtp/cam0" : "ffmpeg/cam0";
+}
+
+std::string FFMPEGDataset::getImuFrame() const {
+    return imuFrame;
+}
+
+void FFMPEGDataset::enableLiveImu(const schlam::config::LiveImu& settings,
+                                 tft::Transformer& transformer, int argc, char** argv) {
+#if SCHLAM_WITH_ROS2
+    if (stream_->useMediaTimestamps) {
+        throw std::invalid_argument("dataset.liveImu needs a live video source with host-clock timestamps");
+    }
+    const auto& [x, y, z] = settings.cameraToImuTranslation;
+    const auto& [qx, qy, qz, qw] = settings.cameraToImuQuaternion;
+    transformer.registerTransform(std::make_shared<tft::RigidTransform3D>(
+        getCameraFrame(), getImuFrame(), Eigen::Quaterniond(qw, qx, qy, qz).normalized().toRotationMatrix(),
+        Eigen::Vector3d(x, y, z)));
+    cameraTimeOffset_ = std::chrono::duration_cast<utils::TTimestamp::duration>(
+        std::chrono::duration<double, std::milli>(settings.cameraTimeOffsetMs));
+    imu_ = std::make_unique<LiveImu>(settings, argc, argv);
+#else
+    throw std::invalid_argument("dataset.liveImu requires a build with SCHLAM_WITH_ROS2=ON");
+#endif
+}
+
+std::shared_ptr<IMUData> FFMPEGDataset::getNextIMUData() {
+    return imu_ ? imu_->next() : nullptr;
+}
 
 double FFMPEGDataset::getImageAspectRatio() {
     return static_cast<double>(imageSize_.width) / imageSize_.height;
@@ -276,7 +400,7 @@ std::shared_ptr<ImageData> FFMPEGDataset::getNextImageData() {
         return nullptr;
     }
 
-    const auto timestamp = stream_->timestamp();
+    const auto timestamp = stream_->timestamp() + cameraTimeOffset_;
     auto image = stream_->grayscale();
     if (image.empty()) {
         spdlog::error("Cannot convert FFmpeg frame to grayscale");
@@ -288,6 +412,5 @@ std::shared_ptr<ImageData> FFMPEGDataset::getNextImageData() {
         cv::remap(image, undistorted, undistortMap1_, undistortMap2_, cv::INTER_LINEAR, cv::BORDER_CONSTANT);
         image = std::move(undistorted);
     }
-    return std::make_shared<ImageData>(timestamp, image, intrinsics_,
-                                      stream_->sdp ? "rtp/cam0" : "ffmpeg/cam0");
+    return std::make_shared<ImageData>(timestamp, image, intrinsics_, getCameraFrame());
 }

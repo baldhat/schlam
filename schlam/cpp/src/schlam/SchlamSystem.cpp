@@ -98,7 +98,7 @@ SchlamSystem::SchlamSystem(
         cameraToGroundTruthBody_ = transformer_->findTransform("gt/cam0", "gt/body");
     }
     if (dataset_->hasIMU()) {
-        cameraToIMU_ = transformer_->findTransform("gt/cam0", dataset_->getImuFrame());
+        cameraToIMU_ = transformer_->findTransform(dataset_->getCameraFrame(), dataset_->getImuFrame());
         if (cameraToIMU_) plotter_->setCameraToImu(cameraToIMU_);
     }
 }
@@ -143,7 +143,10 @@ SchlamResult SchlamSystem::run() {
 
         lastImage = data.imageData;
         ++processedFrames;
-        plotter_->updateStatus({state_, processedFrames, candidateMatches, map_ ? map_->getCounts() : MapCounts{}});
+        const bool metricTracking = dataset_->isImuLive() && imuInitialization_.has_value() &&
+            state_ == TrackingState::TRACKING && consecutiveTrackingMisses_ == 0 && !data.imuSamples.empty();
+        plotter_->updateStatus({state_, processedFrames, candidateMatches,
+                                map_ ? map_->getCounts() : MapCounts{}, metricTracking});
         FrameMarkNamed("Frame");
         const double frameMilliseconds = frameTimer.finish();
         processingMilliseconds += frameMilliseconds;

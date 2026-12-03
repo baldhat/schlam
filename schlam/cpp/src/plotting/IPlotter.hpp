@@ -20,6 +20,7 @@ struct PlotterStatus {
     std::size_t processedFrames{0};
     std::size_t candidateMatches{0};
     MapCounts map;
+    bool metricTracking = false;
 };
 
 class IPlotter {

@@ -2,6 +2,8 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
@@ -41,6 +43,33 @@ void read(const YAML::Node& node, const char* key, T& value) {
     else
         value = node[key].as<T>();
 }
+LiveImu parseLiveImu(const YAML::Node& node) {
+    LiveImu imu{};
+    read(node, "topic", imu.topic);
+    const auto extrinsics = node["cameraToImu"];
+    imu.cameraToImuTranslation = extrinsics["translation"].as<std::array<double, 3>>();
+    imu.cameraToImuQuaternion = extrinsics["quaternion"].as<std::array<double, 4>>();
+    imu.gyroscopeNoiseDensity = node["gyroscopeNoiseDensity"].as<double>();
+    imu.gyroscopeRandomWalk = node["gyroscopeRandomWalk"].as<double>();
+    imu.accelerometerNoiseDensity = node["accelerometerNoiseDensity"].as<double>();
+    imu.accelerometerRandomWalk = node["accelerometerRandomWalk"].as<double>();
+    read(node, "cameraTimeOffsetMs", imu.cameraTimeOffsetMs);
+
+    const auto& [x, y, z, w] = imu.cameraToImuQuaternion;
+    const auto quaternionNorm = std::hypot(std::hypot(x, y), std::hypot(z, w));
+    if (imu.topic.empty() ||
+        !std::ranges::all_of(imu.cameraToImuTranslation, [](double value) { return std::isfinite(value); }) ||
+        !std::isfinite(quaternionNorm) || std::abs(quaternionNorm - 1.0) > 1e-3) {
+        throw std::invalid_argument("dataset.liveImu requires a topic, finite translation and unit quaternion");
+    }
+    const std::array noise{imu.gyroscopeNoiseDensity, imu.gyroscopeRandomWalk,
+                            imu.accelerometerNoiseDensity, imu.accelerometerRandomWalk};
+    if (!std::ranges::all_of(noise, [](double value) { return std::isfinite(value) && value > 0.0; }) ||
+        !std::isfinite(imu.cameraTimeOffsetMs) || std::abs(imu.cameraTimeOffsetMs) > 5000.0) {
+        throw std::invalid_argument("dataset.liveImu requires positive noise values and a camera offset within 5000 ms");
+    }
+    return imu;
+}
 }
 
 Config ConfigParser::load(const std::filesystem::path& path) {
@@ -65,6 +94,11 @@ Config ConfigParser::load(const std::filesystem::path& path) {
         if (!hasInputScheme(c.dataset.source)) {
             c.dataset.source = resolveDatasetFile(path, c.dataset.source).string();
         }
+        if (const auto liveImu = n["liveImu"]; liveImu) {
+            c.dataset.liveImu = parseLiveImu(liveImu);
+        }
+    } else if (n && n["liveImu"]) {
+        throw std::invalid_argument("dataset.liveImu requires FFMPEGDataset");
     }
     n.reset(section(root, "plotter"));
     read(n, "type", c.plotter.type); read(n, "zUp", c.plotter.zUp);

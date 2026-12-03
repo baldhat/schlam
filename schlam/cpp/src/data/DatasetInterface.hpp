@@ -19,10 +19,12 @@ public:
     virtual double getImageAspectRatio() = 0;
 
     virtual bool hasIMU() = 0;
+    virtual bool isImuLive() const { return false; }
+    virtual std::string getCameraFrame() const { return "gt/cam0"; }
     virtual std::string getImuFrame() const { return "gt/body"; }
     virtual bool hasGT() = 0;
 
-    // Streams are chronological and return null at EOF or when unavailable.
+    // Streams are chronological. A live IMU may return null temporarily while waiting for samples.
     virtual std::shared_ptr<ImageData> getNextImageData() = 0;
     virtual std::shared_ptr<IMUData> getNextIMUData() = 0;
     virtual std::shared_ptr<GTData> getNextGTData() = 0;
